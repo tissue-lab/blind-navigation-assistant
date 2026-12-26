@@ -1,0 +1,11 @@
+config.py
+.env
+*.db
+*.pt
+venv/
+__pycache__/
+*.py[cod]
+runs/
+eval_report*.json
+uploads/*
+!uploads/.gitkeep

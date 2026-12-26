@@ -1,0 +1,26 @@
+# Custom YOLO26 dataset configuration for ARIADNE Blind Navigation Assistant.
+# Replace `path` with the absolute or relative path to your prepared dataset directory.
+path: ./dataset
+train: images/train
+val: images/val
+test: images/test
+
+names:
+  0: person
+  1: chair
+  2: table
+  3: bag
+  4: bottle
+  5: door
+  6: car
+  7: bicycle
+  8: motorcycle
+  9: bus
+  10: dog
+  11: pothole
+  12: curb
+  13: stairs
+  14: tactile_paving
+  15: pole
+  16: trash_bin
+  17: sign

@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ARIADNE – Blind Navigation Assistant</title>
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body data-authenticated="{{ '1' if session.get('user_id') else '0' }}">
+<main>
+  <header class="topbar">
+    <div class="brand">
+      <h1>ARIADNE – Your way out of the labyrinth</h1>
+      <div class="sub">YOLO26 Object Detection · Position &amp; Distance Estimation · Speech Synthesis</div>
+    </div>
+    <div class="header-actions" id="headerActions" hidden>
+      <span id="detectorBadge" class="badge info">Detector: loading…</span>
+      <span id="userBadge" class="badge"></span>
+      <button id="muteBtn" class="secondary small" type="button" aria-pressed="false">Audio: On</button>
+      <button id="contrastBtn" class="secondary small" type="button" aria-pressed="false">High Contrast</button>
+      <button id="logoutBtn" class="secondary small" type="button">Sign out</button>
+    </div>
+  </header>
+
+  <div class="safety-banner" role="note">
+    <strong>Safety Notice:</strong> Academic prototype (BCS586). Distance estimates and heuristic hazard cues
+    are approximate. Do <strong>not</strong> rely on this app as your sole mobility aid in real-world traffic.
+  </div>
+
+  <!-- AUTH -->
+  <section id="auth" class="card">
+    <h2>Sign in or Register</h2>
+    <div class="row">
+      <input id="username" placeholder="Username (min 3 chars)" autocomplete="username" aria-label="Username" style="flex:1;min-width:180px">
+      <input id="password" type="password" placeholder="Password (min 6 chars)" autocomplete="current-password" aria-label="Password" style="flex:1;min-width:180px">
+    </div>
+    <div class="row">
+      <input id="email" type="email" placeholder="Email (optional, for password reset)" aria-label="Email" style="flex:1;min-width:220px">
+      <select id="role" aria-label="Account role">
+        <option value="user">Visually Impaired User</option>
+        <option value="family">Family / Caregiver</option>
+      </select>
+    </div>
+    <div class="row">
+      <button id="login" type="button">Log in</button>
+      <button id="register" class="secondary" type="button">Register</button>
+      <button id="forgotToggle" class="secondary small" type="button">Forgot password?</button>
+    </div>
+    <div id="forgotBox" hidden style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line)">
+      <p class="muted" style="margin:0 0 6px">Reset password using a one-time token.</p>
+      <div class="row">
+        <input id="forgotUser" placeholder="Username" aria-label="Forgot password username">
+        <button id="requestResetBtn" class="secondary small" type="button">Get reset token</button>
+      </div>
+      <div class="row">
+        <input id="resetToken" placeholder="Reset token" aria-label="Reset token" style="flex:1;min-width:180px">
+        <input id="resetNewPassword" type="password" placeholder="New password (min 6)" aria-label="New password">
+        <button id="confirmResetBtn" class="small" type="button">Update password</button>
+      </div>
+      <p id="resetMsg" class="muted" style="margin:6px 0 0"></p>
+    </div>
+  </section>
+
+  <!-- APP WORKSPACE -->
+  <div id="workspace" hidden>
+    <nav class="tabs" role="tablist" aria-label="ARIADNE Sections">
+      <button class="tab-btn active" role="tab" aria-selected="true" data-tab="nav">Live Navigation</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="analyze">Image &amp; Video</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="assistant">Voice Assistant</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="family">Family</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="eval">Evaluation &amp; Safety</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="settings">Settings</button>
+    </nav>
+
+    <!-- TAB 1: LIVE NAVIGATION -->
+    <div id="tab-nav" class="tabpanel" role="tabpanel">
+      <section class="card">
+        <h2>Where to?</h2>
+        <div class="row">
+          <input id="dest" placeholder="e.g. Cubbon Park, Bengaluru" aria-label="Destination" style="flex:1;min-width:220px">
+          <button id="find" type="button">Find walking route</button>
+        </div>
+        <p id="routeInfo" class="muted" style="margin:6px 0 0"></p>
+        <h3>Route steps (filled in automatically; editable)</h3>
+        <textarea id="route" aria-label="Route steps JSON">[
+  {"instruction":"Walk straight for 100 meters","kind":"left","start":[12.9716,77.5946],"end":[12.9725,77.5946]},
+  {"instruction":"Turn left and continue 80 meters","kind":"straight","start":[12.9725,77.5946],"end":[12.9725,77.5938]}
+]</textarea>
+        <p class="muted" style="margin:6px 0 0">Routes come from OpenStreetMap (needs internet). You can paste custom steps for indoor testing.</p>
+        <div class="row">
+          <button id="start" type="button">Start navigation</button>
+          <button id="stop" class="secondary" type="button">Stop</button>
+          <button id="cam" class="secondary" type="button">Enable camera</button>
+          <button id="repeatBtn" class="secondary small" type="button">Repeat last</button>
+          <button id="voiceCmdBtn" class="secondary small" type="button">🎤 Voice command</button>
+        </div>
+        <div class="row">
+          <label class="switch-row"><input id="liveDetectToggle" type="checkbox" checked> Live object &amp; hazard detection</label>
+          <label class="switch-row"><input id="liveAnnotateToggle" type="checkbox" checked> Show annotated zone overlay</label>
+          <span id="status" class="badge">Idle</span>
+          <span id="liveMetrics" class="badge">Camera off</span>
+        </div>
+      </section>
+
+      <div class="grid-2">
+        <section class="card">
+          <h2>Camera &amp; Zone View</h2>
+          <div class="media-stage">
+            <video id="video" playsinline muted></video>
+            <img id="liveOverlay" class="preview-img hidden" alt="Annotated live camera feed with object detections and left/centre/right zone guides">
+          </div>
+          <p id="liveQuality" class="muted" style="margin:8px 0 0">Zone guides divide the frame into Left | Centre | Right thirds.</p>
+        </section>
+
+        <section class="card">
+          <h2>Guidance Log</h2>
+          <p class="muted" style="margin:0 0 8px">Priorities: [P0] Safety · [P1] Alignment · [P2] Route/Near · [P3] Family · [P4] Assistant · [P5] Info</p>
+          <ul id="log" class="log-list" aria-live="polite"></ul>
+        </section>
+      </div>
+    </div>
+
+    <!-- TAB 2: IMAGE & VIDEO ANALYSIS -->
+    <div id="tab-analyze" class="tabpanel" role="tabpanel" hidden>
+      <section class="card">
+        <h2>Image Upload &amp; Camera Snapshot Analysis</h2>
+        <div class="row">
+          <input id="imgFile" type="file" accept="image/*" aria-label="Upload image for object detection">
+          <button id="analyzeImgBtn" type="button">Analyze Image</button>
+          <button id="captureSnapBtn" class="secondary" type="button">Analyze Live Camera Frame</button>
+          <button id="speakSummaryBtn" class="secondary small" type="button">🔊 Speak Summary</button>
+        </div>
+        <div class="row">
+          <label class="switch-row"><input id="imgHeuristics" type="checkbox" checked> Include heuristic hazard cues (pothole / curb / yellow paving)</label>
+          <label class="switch-row"><input id="imgOnlyNav" type="checkbox"> Navigation-relevant classes only</label>
+        </div>
+        <div class="media-stage" style="margin-top:10px">
+          <img id="imgPreview" class="preview-img hidden" alt="Annotated detection result">
+          <span id="imgEmpty" class="muted" style="padding:24px">Upload an image or capture a frame to run YOLO26 detection, left/centre/right categorization, and distance estimation.</span>
+        </div>
+        <div id="imgSummaryBox" class="summary-box hidden">
+          <strong>Spoken Guidance Summary:</strong> <span id="imgSummaryText"></span>
+        </div>
+        <div class="grid-kpi" id="imgKpis" hidden>
+          <div class="kpi"><div class="val" id="kpiDetCount">0</div><div class="lbl">Detections</div></div>
+          <div class="kpi"><div class="val" id="kpiLatency">0 ms</div><div class="lbl">Latency</div></div>
+          <div class="kpi"><div class="val" id="kpiQuality">-</div><div class="lbl">Lighting / Quality</div></div>
+          <div class="kpi"><div class="val" id="kpiPaving">-</div><div class="lbl">Tactile Paving</div></div>
+        </div>
+        <div class="table-wrap">
+          <table id="detTable" hidden>
+            <thead>
+              <tr><th>Object</th><th>Zone</th><th>Approx. Distance</th><th>Proximity</th><th>Confidence</th><th>Source</th></tr>
+            </thead>
+            <tbody id="detTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Recorded Video Analysis</h2>
+        <div class="row">
+          <input id="vidFile" type="file" accept="video/*" aria-label="Upload recorded video">
+          <label class="field" style="min-width:110px">Frame stride <input id="vidStride" type="number" value="5" min="1" max="30"></label>
+          <label class="field" style="min-width:110px">Max frames <input id="vidMaxFrames" type="number" value="60" min="5" max="200"></label>
+          <button id="analyzeVidBtn" type="button">Process Video</button>
+        </div>
+        <p id="vidStatus" class="muted" style="margin:8px 0 0"></p>
+        <div id="vidResult" hidden>
+          <div class="grid-kpi">
+            <div class="kpi"><div class="val" id="vidKpiFrames">0</div><div class="lbl">Frames Processed</div></div>
+            <div class="kpi"><div class="val" id="vidKpiFps">0</div><div class="lbl">Processing FPS</div></div>
+            <div class="kpi"><div class="val" id="vidKpiPaving">0%</div><div class="lbl">Paving Detected</div></div>
+            <div class="kpi"><div class="val" id="vidKpiClosest">-</div><div class="lbl">Closest Obstacle</div></div>
+          </div>
+          <div id="vidPlayerWrap" class="row" hidden>
+            <a id="vidDownload" class="badge info" target="_blank" rel="noopener">Open annotated MP4</a>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Time (s)</th><th>Objects Seen</th><th>Quality</th><th>Paving</th></tr></thead>
+              <tbody id="vidTimelineBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 3: MULTI-AGENT VOICE ASSISTANT -->
+    <div id="tab-assistant" class="tabpanel" role="tabpanel" hidden>
+      <section class="card">
+        <h2>Multi-Agent Voice &amp; Chat Assistant</h2>
+        <p class="muted" style="margin:0 0 8px">Routes requests to specialized agents: Scene · Map · Settings · Family · Chat.</p>
+        <div class="row" style="margin-bottom:8px">
+          <button type="button" class="chip" data-prompt="What's ahead?">What's ahead?</button>
+          <button type="button" class="chip" data-prompt="Where am I?">Where am I?</button>
+          <button type="button" class="chip" data-prompt="Next step">Next step</button>
+          <button type="button" class="chip" data-prompt="Speak slower">Speak slower</button>
+          <button type="button" class="chip" data-prompt="Detailed mode">Detailed mode</button>
+          <button type="button" class="chip" data-prompt="Read family messages">Read family messages</button>
+        </div>
+        <div id="chatLog" class="chat-log" aria-live="polite"></div>
+        <div class="row">
+          <input id="chatInput" placeholder="Type or click mic to speak a command…" aria-label="Assistant message" style="flex:1;min-width:220px">
+          <button id="chatMicBtn" class="secondary" type="button">🎤 Speak</button>
+          <button id="chatSendBtn" type="button">Send</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 4: FAMILY ACCOUNTS & LOCATION SHARING -->
+    <div id="tab-family" class="tabpanel" role="tabpanel" hidden>
+      <div class="grid-2">
+        <section class="card">
+          <h2>Linked Family &amp; Location Sharing</h2>
+          <div class="row">
+            <input id="linkUsername" placeholder="Username to link" aria-label="Family username">
+            <input id="linkRelation" placeholder="Relation (e.g. parent)" aria-label="Relation" style="max-width:160px">
+            <button id="linkBtn" type="button">Link Account</button>
+            <button id="refreshFamilyBtn" class="secondary small" type="button">Refresh</button>
+          </div>
+          <div id="familyLinks" style="margin-top:12px"></div>
+        </section>
+
+        <section class="card">
+          <h2>Family Messages (Priority [P3])</h2>
+          <div class="row">
+            <select id="msgRecipient" aria-label="Recipient" style="min-width:140px"></select>
+            <input id="msgText" placeholder="Send a message (spoken aloud at P3)" aria-label="Family message" style="flex:1">
+            <button id="sendMsgBtn" type="button">Send</button>
+          </div>
+          <ul id="familyMessages" class="log-list" style="margin-top:12px"></ul>
+        </section>
+      </div>
+    </div>
+
+    <!-- TAB 5: EVALUATION & SAFETY TESTING -->
+    <div id="tab-eval" class="tabpanel" role="tabpanel" hidden>
+      <section class="card">
+        <h2>Performance Evaluation (Lighting Conditions &amp; Latency)</h2>
+        <div class="row">
+          <input id="evalFile" type="file" accept="image/*" aria-label="Optional benchmark image">
+          <button id="runEvalBtn" type="button">Run Lighting Benchmark</button>
+          <button id="loadEvalHistoryBtn" class="secondary small" type="button">Refresh History</button>
+        </div>
+        <p id="evalStatus" class="muted" style="margin:6px 0 0">Tests normal, low light, very dark, bright glare, motion blur, and low contrast conditions.</p>
+        <div id="evalResult" hidden>
+          <div class="grid-kpi">
+            <div class="kpi"><div class="val" id="evMeanLat">0 ms</div><div class="lbl">Mean Latency</div></div>
+            <div class="kpi"><div class="val" id="evP95Lat">0 ms</div><div class="lbl">P95 Latency</div></div>
+            <div class="kpi"><div class="val" id="evFps">0</div><div class="lbl">Estimated FPS</div></div>
+            <div class="kpi"><div class="val" id="evDetector">-</div><div class="lbl">Detector</div></div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Condition</th><th>Avg Detections</th><th>Avg Conf</th><th>Latency (ms)</th><th>Quality Status</th><th>Retention vs Normal</th></tr></thead>
+              <tbody id="evalTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <h3>Recent Benchmark Runs</h3>
+        <div id="evalHistory" class="muted">No runs loaded yet.</div>
+      </section>
+
+      <div class="grid-2">
+        <section class="card">
+          <h2>Safety &amp; Usability Checklist</h2>
+          <p class="muted" style="margin:0 0 8px">Progress: <strong id="checkProgress">0 / 10</strong></p>
+          <div id="checklistBox"></div>
+        </section>
+
+        <section class="card">
+          <h2>Log Usability Trial Feedback</h2>
+          <div class="grid-2" style="gap:8px">
+            <label class="field">Scenario <input id="fbScenario" placeholder="e.g. Indoor hallway walk"></label>
+            <label class="field">Lighting
+              <select id="fbLighting">
+                <option value="normal">Normal / Daylight</option>
+                <option value="low_light">Low Light / Dusk</option>
+                <option value="bright_glare">Bright Glare</option>
+                <option value="indoor">Indoor Fluorescent</option>
+              </select>
+            </label>
+            <label class="field">Audio Clarity (1-5) <input id="fbClarity" type="number" min="1" max="5" value="4"></label>
+            <label class="field">Responsiveness (1-5) <input id="fbLatency" type="number" min="1" max="5" value="4"></label>
+            <label class="field">Perceived Safety (1-5) <input id="fbSafety" type="number" min="1" max="5" value="4"></label>
+            <label class="field">False Alerts <input id="fbFalse" type="number" min="0" value="0"></label>
+          </div>
+          <label class="field" style="margin-top:8px">Notes <textarea id="fbNotes" style="min-height:70px" placeholder="Observations, confusing phrases, missed obstacles…"></textarea></label>
+          <div class="row"><button id="fbSubmitBtn" type="button">Save Trial Feedback</button></div>
+          <div id="fbSummary" class="muted" style="margin-top:10px"></div>
+        </section>
+      </div>
+    </div>
+
+    <!-- TAB 6: SETTINGS -->
+    <div id="tab-settings" class="tabpanel" role="tabpanel" hidden>
+      <section class="card">
+        <h2>Voice &amp; Detection Settings</h2>
+        <div class="grid-2">
+          <label class="field">Preferred Name <input id="setPreferredName" placeholder="Optional"></label>
+          <label class="field">Guidance Verbosity Mode
+            <select id="setMode">
+              <option value="concise">Concise (short alerts)</option>
+              <option value="standard">Standard (balanced)</option>
+              <option value="detailed">Detailed (distance + confidence)</option>
+            </select>
+          </label>
+          <label class="field"><span class="field-head">Voice Speed: <span id="setSpeedVal">1.0</span>x</span>
+            <input id="setSpeed" type="range" min="0.5" max="2.0" step="0.05" value="1.0">
+          </label>
+          <label class="field"><span class="field-head">Voice Volume: <span id="setVolVal">100</span>%</span>
+            <input id="setVol" type="range" min="0.1" max="1.0" step="0.05" value="1.0">
+          </label>
+          <label class="field"><span class="field-head">Detection Confidence Threshold: <span id="setConfVal">0.35</span></span>
+            <input id="setConf" type="range" min="0.15" max="0.80" step="0.05" value="0.35">
+          </label>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <label class="switch-row"><input id="setEnc" type="checkbox" checked> Encouragement prompts</label>
+          <label class="switch-row"><input id="setAudioAlerts" type="checkbox" checked> Live obstacle audio alerts</label>
+          <label class="switch-row"><input id="setContrast" type="checkbox"> High-contrast accessibility mode</label>
+        </div>
+        <div class="row" style="margin-top:14px">
+          <button id="saveSettingsBtn" type="button">Save Settings</button>
+          <button id="testVoiceBtn" class="secondary" type="button">Test Voice</button>
+        </div>
+        <p id="settingsMsg" class="muted" style="margin:6px 0 0"></p>
+      </section>
+    </div>
+  </div>
+</main>
+<script src="/static/js/guidance.js"></script>
+<script src="/static/js/navigation_ui.js"></script>
+</body>
+</html>
