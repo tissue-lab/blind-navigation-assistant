@@ -2,8 +2,6 @@
 
 An AI-powered assistive walking-navigation system combining **YOLO26 object detection**, **position estimation (left / centre / right)**, **approximate monocular distance estimation**, **specialized surface-hazard detection (potholes, curbs, tactile paving)**, **priority-based speech synthesis**, **multi-agent voice assistant**, **OpenStreetMap route guidance**, **recorded-video analysis**, **family location sharing & messaging**, and **lighting/latency/usability evaluation**.
 
-Built as a completion of the BCS586 Mini Project (*Blind Navigation Assistant Using YOLO Object Detection and Speech Synthesis*, RVITM).
-
 > **Safety Warning:** This is an academic prototype. Monocular distance estimates and classical fallback hazard cues are approximate. It has **not** been certified as a mobility device and must **not** replace a white cane, guide dog, or human assistance in real-world traffic.
 
 ## Quick Start (Windows)
