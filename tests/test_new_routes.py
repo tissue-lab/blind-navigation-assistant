@@ -112,6 +112,27 @@ class NewRoutesTests(unittest.TestCase):
         ev_types = [e["type"] for e in self.c.get("/api/navigation/events").get_json()["events"]]
         self.assertIn("obstacle_warning", ev_types)
 
+        # Low-latency path: annotate=0 omits base64 image and returns ID-stamped alerts matching /events
+        guidance.alert_engine.reset_user(self.c.get("/api/auth/me").get_json()["id"])
+        fr3 = self.c.post(
+            "/api/navigation/frame",
+            data={
+                "frame": (io.BytesIO(_png_bytes()), "f.png"),
+                "seq": "3",
+                "detect_objects": "1",
+                "annotate": "0",
+                "imgsz": "320",
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(fr3.status_code, 200)
+        j3 = fr3.get_json()
+        self.assertNotIn("annotated_image", j3)
+        self.assertTrue(j3.get("alerts"))
+        self.assertIn("id", j3["alerts"][0])
+        bus_ids = {e["id"] for e in self.c.get("/api/navigation/events").get_json()["events"]}
+        self.assertIn(j3["alerts"][0]["id"], bus_ids)
+
         # Assistant "What's ahead?" uses latest snapshot
         chat = self.c.post("/api/assistant/chat", json={"message": "What's ahead?"}).get_json()
         self.assertEqual(chat["agent"], "scene")

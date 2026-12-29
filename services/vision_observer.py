@@ -120,6 +120,8 @@ class VisionObserver:
         conf_threshold: Optional[float] = None,
         include_annotated: bool = False,
         user_mode: str = "standard",
+        imgsz: int = 320,
+        hfov_deg: float = 70.0,
     ) -> Dict:
         """Process one frame. Out-of-order and stale frames are rejected, not applied."""
         t0 = self._clock()
@@ -139,6 +141,8 @@ class VisionObserver:
                     conf_threshold=conf_threshold,
                     stream_id=stream_id,
                     stabilize=True,
+                    imgsz=imgsz,
+                    hfov_deg=hfov_deg,
                 )
             except Exception:
                 return {"accepted": False, "reason": "decode_error", "seq": seq}

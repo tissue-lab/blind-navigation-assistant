@@ -27,15 +27,52 @@ class DistanceAndZoneTests(unittest.TestCase):
         self.assertEqual(classify_zone(590, 640), "right")
 
     def test_pinhole_distance_person(self):
-        # Tall bounding box (~380 px in 480 px image) -> close person (~2.4 m)
-        dist_close, method = estimate_distance("person", (220, 50, 420, 430), 480)
-        dist_far, _ = estimate_distance("person", (300, 150, 340, 270), 480)
+        # Uncropped standing person (~384 px tall, narrow full-body width) at 2.0 m in 640x480
+        dist_close, method = estimate_distance("person", (265, 45, 375, 429), 480, image_width=640)
+        dist_far, _ = estimate_distance("person", (291, 140, 349, 332), 480, image_width=640)
         self.assertEqual(method, "pinhole")
+        self.assertAlmostEqual(dist_close, 2.0, delta=0.2)
+        self.assertAlmostEqual(dist_far, 4.0, delta=0.3)
         self.assertLess(dist_close, dist_far)
         self.assertEqual(classify_proximity(1.2), "very_close")
         self.assertEqual(classify_proximity(2.5), "near")
         self.assertEqual(classify_proximity(5.0), "medium")
         self.assertEqual(classify_proximity(9.0), "far")
+
+    def test_seated_and_cropped_person_not_overestimated(self):
+        # Seated person at laptop ~0.7 m away: head+shoulders touch bottom edge, w=300, h=329
+        d_seated, method = estimate_distance("person", (180, 150, 480, 479), 480, image_width=640)
+        self.assertEqual(method, "pinhole_width")
+        self.assertLess(d_seated, 0.9)
+        self.assertEqual(classify_proximity(d_seated), "very_close")
+
+        # Standing person filling full frame height (top + bottom cropped) -> very_close, NOT >1.9m
+        d_full, _ = estimate_distance("person", (205, 0, 435, 480), 480, image_width=640)
+        self.assertLess(d_full, 1.1)
+
+        # Very close person touching all 4 edges -> <= 0.55m
+        d_lens, _ = estimate_distance("person", (0, 0, 640, 480), 480, image_width=640)
+        self.assertLessEqual(d_lens, 0.55)
+
+        # Seated person behind desk (not touching bottom edge, squat aspect h/w < 1.9)
+        d_desk, m_desk = estimate_distance("person", (230, 120, 410, 340), 480, image_width=640)
+        self.assertEqual(m_desk, "pinhole_width")
+        self.assertLess(d_desk, 1.5)
+
+    def test_aspect_ratio_and_hfov_consistency(self):
+        # Same physical standing person occupying same fraction of 640-wide frame: 4:3 vs 16:9
+        d_43, _ = estimate_distance("person", (270, 50, 370, 434), 480, image_width=640, hfov_deg=70.0)
+        d_169, _ = estimate_distance("person", (270, 15, 370, 399), 420, image_width=640, hfov_deg=70.0)
+        self.assertAlmostEqual(d_43, d_169, delta=0.05)
+        # Raising HFOV lowers estimated distance
+        d_wide, _ = estimate_distance("person", (270, 50, 370, 434), 480, image_width=640, hfov_deg=85.0)
+        self.assertLess(d_wide, d_43)
+
+    def test_side_view_car_skips_front_width_fallback(self):
+        # Wide side-profile car cropped slightly at bottom should use height, not narrow front width
+        d_car, method = estimate_distance("car", (40, 240, 600, 470), 480, image_width=640)
+        self.assertEqual(method, "pinhole")
+        self.assertGreater(d_car, 2.0)
 
     def test_ground_plane_hazard_distance(self):
         near_d, method = estimate_distance("pothole", (200, 390, 350, 450), 480)
@@ -77,6 +114,19 @@ class QualityAndStabilizationTests(unittest.TestCase):
 
         urgent = [{"label": "person", "zone": "centre", "proximity": "very_close", "conf": 0.85, "source": "yolo"}]
         self.assertEqual(len(stab.update("s2", urgent)), 1)
+
+        # Moving a held bottle across zone thirds stays confirmed by label
+        stab.update("s3", [{"label": "bottle", "zone": "left", "proximity": "near", "conf": 0.35, "source": "yolo"}])
+        moved = stab.update("s3", [{"label": "bottle", "zone": "centre", "proximity": "near", "conf": 0.36, "source": "yolo"}])
+        self.assertEqual(len(moved), 1)
+
+    def test_bottle_threshold_and_slider_respected(self):
+        from services.obstacle_detector import filter_detections
+        bottle_32 = [{"label": "bottle", "conf": 0.32, "bbox": [100, 100, 150, 260], "source": "yolo"}]
+        self.assertEqual(len(filter_detections(bottle_32, 640, 480, conf_threshold=0.35)), 1)
+        bottle_22 = [{"label": "bottle", "conf": 0.22, "bbox": [100, 100, 150, 260], "source": "yolo"}]
+        self.assertEqual(len(filter_detections(bottle_22, 640, 480, conf_threshold=0.20)), 1)
+        self.assertEqual(len(filter_detections(bottle_22, 640, 480, conf_threshold=0.35)), 0)
 
 
 class HazardAndAnnotationTests(unittest.TestCase):

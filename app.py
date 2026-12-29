@@ -36,6 +36,7 @@ def create_app(test_config=None) -> Flask:
     os.makedirs("yolo", exist_ok=True)
 
     from routes import assistant, auth, evaluation, family, guidance, vision
+    guidance.invalidate_settings()
     app.register_blueprint(auth.bp)
     app.register_blueprint(guidance.bp)
     app.register_blueprint(vision.bp)
@@ -47,10 +48,24 @@ def create_app(test_config=None) -> Flask:
     def index():
         return render_template("index.html")
 
+    if not app.config.get("TESTING") and app.config.get("WARMUP_DETECTOR", True):
+        import threading
+
+        def _warmup():
+            with app.app_context():
+                try:
+                    obs = guidance.get_observer()
+                    if obs.obstacle_detector is not None:
+                        obs.obstacle_detector.warmup(imgsz=416)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_warmup, daemon=True).start()
+
     return app
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8123))
     print(f"\n>>> Open http://127.0.0.1:{port} in your browser <<<\n")
-    create_app().run(host="127.0.0.1", port=port, debug=False)
+    create_app().run(host="127.0.0.1", port=port, debug=False, threaded=True)

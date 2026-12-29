@@ -96,7 +96,14 @@
         </div>
         <div class="row">
           <label class="switch-row"><input id="liveDetectToggle" type="checkbox" checked> Live object &amp; hazard detection</label>
-          <label class="switch-row"><input id="liveAnnotateToggle" type="checkbox" checked> Show annotated zone overlay</label>
+          <label class="switch-row"><input id="liveAnnotateToggle" type="checkbox" checked> Show zone overlay</label>
+          <label class="switch-row">Speed:
+            <select id="liveImgsz" aria-label="Live detection resolution" style="min-height:36px;padding:4px 8px">
+              <option value="320">Fast (320px)</option>
+              <option value="416" selected>Balanced (416px)</option>
+              <option value="640">Accurate (640px)</option>
+            </select>
+          </label>
           <span id="status" class="badge">Idle</span>
           <span id="liveMetrics" class="badge">Camera off</span>
         </div>
@@ -107,7 +114,7 @@
           <h2>Camera &amp; Zone View</h2>
           <div class="media-stage">
             <video id="video" playsinline muted></video>
-            <img id="liveOverlay" class="preview-img hidden" alt="Annotated live camera feed with object detections and left/centre/right zone guides">
+            <canvas id="liveCanvas" class="overlay-canvas" aria-hidden="true"></canvas>
           </div>
           <p id="liveQuality" class="muted" style="margin:8px 0 0">Zone guides divide the frame into Left | Centre | Right thirds.</p>
         </section>
@@ -314,6 +321,10 @@
           </label>
           <label class="field"><span class="field-head">Detection Confidence Threshold: <span id="setConfVal">0.35</span></span>
             <input id="setConf" type="range" min="0.15" max="0.80" step="0.05" value="0.35">
+          </label>
+          <label class="field"><span class="field-head">Camera Horizontal FOV: <span id="setHfovVal">70</span>°</span>
+            <input id="setHfov" type="range" min="45" max="95" step="1" value="70">
+            <span class="muted" style="font-size:0.78rem">Raise if distances read too far; lower if too close.</span>
           </label>
         </div>
         <div class="row" style="margin-top:12px">

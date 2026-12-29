@@ -81,6 +81,11 @@ def update_settings():
             updates["conf_threshold"] = round(max(0.15, min(0.85, float(data["conf_threshold"]))), 2)
         except (TypeError, ValueError):
             return jsonify({"error": "conf_threshold must be numeric"}), 400
+    if "camera_hfov" in data:
+        try:
+            updates["camera_hfov"] = round(max(45.0, min(100.0, float(data["camera_hfov"]))), 1)
+        except (TypeError, ValueError):
+            return jsonify({"error": "camera_hfov must be numeric"}), 400
     if "user_mode" in data:
         mode = str(data["user_mode"]).strip().lower()
         if mode not in ("concise", "standard", "detailed"):
@@ -91,6 +96,8 @@ def update_settings():
             updates[flag] = 1 if bool(data[flag]) else 0
 
     db.update_settings(session["user_id"], **updates)
+    from routes import guidance
+    guidance.invalidate_settings(session["user_id"])
     return jsonify({"ok": True, "settings": db.get_settings(session["user_id"])})
 
 

@@ -28,8 +28,23 @@ from services.hazard_detector import HAZARD_CLASSES, detect_hazards_image
 
 DEFAULT_CONF_THRESHOLD = 0.35
 DEFAULT_IOU_NMS = 0.50
+DEFAULT_IMGSZ = 640
+DEFAULT_LIVE_IMGSZ = 320
+DEFAULT_MAX_DET = 20
 
-# Per-class overrides to curb noisy small-object false positives while keeping critical classes responsive.
+try:
+    import torch  # type: ignore
+except Exception:
+    torch = None
+
+try:
+    import cv2  # type: ignore
+except Exception:
+    cv2 = None
+
+# Per-class defaults (at DEFAULT_CONF_THRESHOLD) so small handheld objects like bottles/cups/phones
+# remain detectable without requiring the user to hunt through Settings. When the user changes
+# `conf_threshold` in Settings, their chosen value is respected directly.
 CLASS_CONF_OVERRIDES: Dict[str, float] = {
     "person": 0.32,
     "car": 0.35,
@@ -41,15 +56,15 @@ CLASS_CONF_OVERRIDES: Dict[str, float] = {
     "pothole": 0.30,
     "curb": 0.30,
     "tactile_paving": 0.35,
-    "chair": 0.38,
-    "bench": 0.38,
-    "backpack": 0.42,
-    "handbag": 0.45,
-    "bottle": 0.48,
-    "cup": 0.50,
-    "cell phone": 0.50,
-    "book": 0.55,
-    "clock": 0.55,
+    "chair": 0.32,
+    "bench": 0.32,
+    "backpack": 0.35,
+    "handbag": 0.35,
+    "bottle": 0.28,
+    "cup": 0.30,
+    "cell phone": 0.30,
+    "book": 0.38,
+    "clock": 0.40,
 }
 
 # Relevance filter: prioritize navigation-relevant objects (all custom hazard classes pass through).
@@ -160,13 +175,17 @@ def enrich_detection(
     width: int,
     height: int,
     focal_px: Optional[float] = None,
+    hfov_deg: float = 70.0,
 ) -> Dict:
     """Attach zone ('left'/'centre'/'right'), approx distance_m, proximity, and category."""
     x1, y1, x2, y2 = [float(v) for v in raw["bbox"][:4]]
     cx = (x1 + x2) / 2.0
     label = str(raw.get("label", "object")).strip().lower()
     zone = classify_zone(cx, width)
-    dist_m, method = estimate_distance(label, (x1, y1, x2, y2), height, focal_px=focal_px)
+    dist_m, method = estimate_distance(
+        label, (x1, y1, x2, y2), height,
+        focal_px=focal_px, image_width=width, hfov_deg=hfov_deg,
+    )
     proximity = classify_proximity(dist_m)
     category = raw.get("category")
     if not category:
@@ -194,17 +213,21 @@ def filter_detections(
     width: int,
     height: int,
     conf_threshold: float = DEFAULT_CONF_THRESHOLD,
-    min_area_ratio: float = 0.0015,
+    min_area_ratio: float = 0.0008,
     only_navigation_relevant: bool = False,
 ) -> List[Dict]:
     """Filter low-confidence, tiny-speck, or irrelevant detections."""
     img_area = float(max(1, width * height))
+    use_defaults = abs(conf_threshold - DEFAULT_CONF_THRESHOLD) < 1e-6
     out: List[Dict] = []
     for d in detections:
         label = str(d.get("label", "")).strip().lower()
         conf = float(d.get("conf", 0.0))
-        min_conf = max(conf_threshold, CLASS_CONF_OVERRIDES.get(label, conf_threshold)) if conf_threshold <= 0.35 else max(conf_threshold, 0.0)
-        # If user raised threshold above override, honor user threshold.
+        if use_defaults:
+            min_conf = CLASS_CONF_OVERRIDES.get(label, conf_threshold)
+        else:
+            # Always honor an explicitly customized confidence slider (whether raised or lowered)
+            min_conf = max(0.0, conf_threshold)
         if d.get("source") == "heuristic":
             # Heuristic detectors already enforce conservative confidence caps (0.30-0.65).
             min_conf = min(min_conf, max(0.28, conf_threshold))
@@ -240,16 +263,17 @@ class DetectionStabilizer:
         hist.append(detections)
         confirmed: List[Dict] = []
         for det in detections:
-            key = (det["label"], det["zone"])
+            label = det["label"]
             # Immediate pass-through for very close high-confidence obstacles/hazards
             if det.get("proximity") == "very_close" and det.get("conf", 0.0) >= 0.50 and det.get("source") == "yolo":
                 det_copy = dict(det)
                 det_copy["confirmed"] = True
                 confirmed.append(det_copy)
                 continue
+            # Match by label (not rigid zone) so moving/held objects crossing thirds don't drop out
             hits = sum(
                 1 for frame in hist
-                if any((prev["label"], prev["zone"]) == key for prev in frame)
+                if any(prev["label"] == label for prev in frame)
             )
             if hits >= self.min_hits:
                 det_copy = dict(det)
@@ -341,8 +365,13 @@ class ObstacleDetector:
             "hazard_classes": hazard_classes or (["tactile_paving", "curb", "pothole"] if self.enable_heuristics else []),
         }
 
-    def _run_yolo(self, model, img: Image.Image, conf: float) -> List[Dict]:
-        res = model.predict(img, conf=min(conf, 0.25), verbose=False)[0]
+    def _run_yolo(self, model, img, conf: float, imgsz: int = DEFAULT_IMGSZ) -> List[Dict]:
+        kwargs = dict(conf=min(conf, 0.20), imgsz=int(imgsz), max_det=DEFAULT_MAX_DET, verbose=False)
+        if torch is not None:
+            with torch.inference_mode():
+                res = model.predict(img, **kwargs)[0]
+        else:
+            res = model.predict(img, **kwargs)[0]
         names = getattr(model, "names", {})
         out: List[Dict] = []
         for box in res.boxes:
@@ -359,6 +388,20 @@ class ObstacleDetector:
             })
         return out
 
+    def warmup(self, imgsz: int = DEFAULT_LIVE_IMGSZ) -> None:
+        """Run one dummy inference so the first live camera frame has no cold-start stall."""
+        dummy = Image.new("RGB", (imgsz, imgsz), (128, 128, 128))
+        if self.object_model is not None:
+            try:
+                self._run_yolo(self.object_model, dummy, self.conf_threshold, imgsz=imgsz)
+            except Exception:
+                pass
+        if self.hazard_model is not None:
+            try:
+                self._run_yolo(self.hazard_model, dummy, self.conf_threshold, imgsz=imgsz)
+            except Exception:
+                pass
+
     def detect_image(
         self,
         img: Image.Image,
@@ -368,13 +411,19 @@ class ObstacleDetector:
         stabilize: bool = False,
         only_navigation_relevant: bool = False,
         focal_px: Optional[float] = None,
+        imgsz: int = DEFAULT_IMGSZ,
+        bgr_array=None,
+        hfov_deg: float = 70.0,
     ) -> Dict:
         """Analyze a PIL image and return detections, quality, paving boxes, and timing."""
         t0 = time.perf_counter()
-        rgb = img.convert("RGB")
+        rgb = img if img.mode == "RGB" else img.convert("RGB")
         w, h = rgb.size
         conf = self.conf_threshold if conf_threshold is None else float(conf_threshold)
         use_heur = self.enable_heuristics if include_heuristics is None else bool(include_heuristics)
+        eff_imgsz = max(160, min(1280, int(imgsz)))
+        # Pass BGR numpy array directly to Ultralytics when available (avoids PIL->numpy conversion)
+        yolo_input = bgr_array if bgr_array is not None else rgb
 
         quality = assess_frame_quality(rgb)
         raw: List[Dict] = []
@@ -383,9 +432,9 @@ class ObstacleDetector:
             raw.extend(self._custom_object_fn(rgb))
         else:
             if self.object_model is not None:
-                raw.extend(self._run_yolo(self.object_model, rgb, conf))
+                raw.extend(self._run_yolo(self.object_model, yolo_input, conf, imgsz=eff_imgsz))
             if self.hazard_model is not None:
-                raw.extend(self._run_yolo(self.hazard_model, rgb, conf))
+                raw.extend(self._run_yolo(self.hazard_model, yolo_input, conf, imgsz=eff_imgsz))
 
         if use_heur:
             # Skip heuristic surface cues when YOLO already found tactile_paving/pothole/curb
@@ -402,7 +451,7 @@ class ObstacleDetector:
             raw, w, h, conf_threshold=conf, only_navigation_relevant=only_navigation_relevant
         )
         deduped = suppress_duplicates(filtered)
-        enriched = [enrich_detection(d, w, h, focal_px=focal_px) for d in deduped]
+        enriched = [enrich_detection(d, w, h, focal_px=focal_px, hfov_deg=hfov_deg) for d in deduped]
         enriched.sort(key=lambda d: (d["distance_m"], -d["conf"]))
 
         # Extract tactile paving boxes in VisionObserver format [x1, y1, x2, y2, conf]
@@ -424,11 +473,20 @@ class ObstacleDetector:
             "paving_boxes": paving_boxes,
             "quality": quality,
             "latency_ms": latency_ms,
+            "imgsz": eff_imgsz,
             "detector": self.object_model_name,
             "hazard_detector": self.hazard_model_name if self.hazard_model else ("heuristic" if use_heur else "none"),
         }
 
     def detect_bytes(self, image_bytes: bytes, **kwargs) -> Dict:
+        bgr = None
+        if cv2 is not None and self.object_model is not None and self._custom_object_fn is None:
+            arr = np.frombuffer(image_bytes, dtype=np.uint8)
+            decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if decoded is not None:
+                bgr = decoded
+                img = Image.fromarray(cv2.cvtColor(decoded, cv2.COLOR_BGR2RGB))
+                return self.detect_image(img, bgr_array=bgr, **kwargs)
         img = Image.open(io.BytesIO(image_bytes))
         img.load()
         return self.detect_image(img, **kwargs)

@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS user_settings (
     encouragement INTEGER DEFAULT 1,
     high_contrast INTEGER DEFAULT 0,
     audio_alerts INTEGER DEFAULT 1,
-    conf_threshold REAL DEFAULT 0.35
+    conf_threshold REAL DEFAULT 0.35,
+    camera_hfov REAL DEFAULT 70.0
 );
 CREATE TABLE IF NOT EXISTS family_links (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -93,6 +94,7 @@ _SETTINGS_MIGRATIONS = [
     ("high_contrast", "INTEGER DEFAULT 0"),
     ("audio_alerts", "INTEGER DEFAULT 1"),
     ("conf_threshold", "REAL DEFAULT 0.35"),
+    ("camera_hfov", "REAL DEFAULT 70.0"),
 ]
 
 
@@ -165,6 +167,7 @@ ALLOWED_SETTINGS = {
     "high_contrast",
     "audio_alerts",
     "conf_threshold",
+    "camera_hfov",
 }
 
 

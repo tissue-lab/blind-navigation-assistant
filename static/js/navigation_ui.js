@@ -58,6 +58,9 @@
     const conf = Number(s.conf_threshold || 0.35);
     $('setConf').value = conf;
     $('setConfVal').textContent = conf.toFixed(2);
+    const hfov = Number(s.camera_hfov || 70);
+    $('setHfov').value = hfov;
+    $('setHfovVal').textContent = Math.round(hfov);
     $('setEnc').checked = Boolean(s.encouragement);
     $('setAudioAlerts').checked = audioAlerts;
     $('setContrast').checked = hc;
@@ -239,83 +242,249 @@
     { enableHighAccuracy: true, timeout: 15000 });
   }
 
-  // ---- live camera: latest-frame processing, one request in flight ----
-  let stream = null, seq = 0, camTimer = null, inFlight = false, delay = 350;
+  // ---- live camera: native 30-60 FPS <video> + transparent <canvas> overlay + low-latency JSON detection ----
+  let stream = null, seq = 0, camTimer = null, inFlight = false, activeAbort = null;
+  let lastDetections = [], lastDetSize = { w: 0, h: 0 }, lastQuality = null, overlayRaf = null;
+  let smoothedFps = 0, lastFrameDoneAt = 0;
+  const captureCanvas = document.createElement('canvas');
+  const captureCtx = captureCanvas.getContext('2d');
+
+  const PROX_COLORS = {
+    very_close: '#ef4444',
+    near: '#f59e0b',
+    medium: '#3b82f6',
+    far: '#22c55e',
+    unknown: '#94a3b8',
+  };
+
+  function clearOverlay() {
+    const cv = $('liveCanvas');
+    if (!cv) return;
+    const ctx = cv.getContext('2d');
+    ctx.clearRect(0, 0, cv.width, cv.height);
+  }
+
+  function drawOverlay() {
+    overlayRaf = null;
+    if (!stream) return;
+    const v = $('video');
+    const cv = $('liveCanvas');
+    const stage = cv.parentElement;
+    if (!$('liveAnnotateToggle').checked || !v.videoWidth || !v.videoHeight) {
+      clearOverlay();
+      return;
+    }
+
+    const dpr = window.devicePixelRatio || 1;
+    const sw = Math.max(1, stage.clientWidth);
+    const sh = Math.max(1, stage.clientHeight);
+    if (cv.width !== Math.round(sw * dpr) || cv.height !== Math.round(sh * dpr)) {
+      cv.width = Math.round(sw * dpr);
+      cv.height = Math.round(sh * dpr);
+    }
+    const ctx = cv.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, sw, sh);
+
+    // Match <video> object-fit: contain box inside the stage
+    const vw = v.videoWidth, vh = v.videoHeight;
+    const scale = Math.min(sw / vw, sh / vh);
+    const drawW = vw * scale, drawH = vh * scale;
+    const ox = (sw - drawW) / 2, oy = (sh - drawH) / 2;
+
+    // Yellow Left | Centre | Right guide lines
+    const xl = ox + drawW / 3, xr = ox + (2 * drawW) / 3;
+    ctx.strokeStyle = 'rgba(250, 204, 21, 0.78)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(xl, oy); ctx.lineTo(xl, oy + drawH);
+    ctx.moveTo(xr, oy); ctx.lineTo(xr, oy + drawH);
+    ctx.stroke();
+
+    ctx.font = '600 11px system-ui, sans-serif';
+    for (const [label, zx] of [['LEFT', ox + drawW / 6], ['CENTRE', ox + drawW / 2], ['RIGHT', ox + (5 * drawW) / 6]]) {
+      const tw = ctx.measureText(label).width;
+      ctx.fillStyle = 'rgba(15, 17, 21, 0.65)';
+      ctx.fillRect(zx - tw / 2 - 5, oy + 6, tw + 10, 18);
+      ctx.fillStyle = '#facc15';
+      ctx.fillText(label, zx - tw / 2, oy + 19);
+    }
+
+    // Bounding boxes mapped from capture coordinates to rendered video rect
+    const srcW = lastDetSize.w || vw;
+    const srcH = lastDetSize.h || vh;
+    const sx = drawW / srcW, sy = drawH / srcH;
+
+    ctx.font = '700 12px system-ui, sans-serif';
+    for (const det of lastDetections) {
+      if (!det.bbox || det.bbox.length < 4) continue;
+      const x1 = ox + det.bbox[0] * sx;
+      const y1 = oy + det.bbox[1] * sy;
+      const x2 = ox + det.bbox[2] * sx;
+      const y2 = oy + det.bbox[3] * sy;
+      const isPaving = det.label === 'tactile_paving' || det.category === 'paving';
+      const color = isPaving ? '#facc15' : (det.category === 'hazard' && (det.proximity === 'very_close' || det.proximity === 'near') ? '#dc2626' : (PROX_COLORS[det.proximity] || '#ef4444'));
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = det.proximity === 'very_close' ? 3.5 : 2.5;
+      ctx.strokeRect(x1, y1, Math.max(2, x2 - x1), Math.max(2, y2 - y1));
+
+      const distTxt = det.distance_m != null ? ` ~${Number(det.distance_m).toFixed(1)}m` : '';
+      const estTxt = det.source === 'heuristic' ? ' est' : '';
+      const text = `${det.label.replace(/_/g, ' ')} ${Number(det.conf || 0).toFixed(2)}${distTxt}${estTxt}`;
+      const tw = ctx.measureText(text).width;
+      const py = Math.max(oy, y1 - 20);
+      ctx.fillStyle = color;
+      ctx.fillRect(x1, py, Math.min(ox + drawW - x1, tw + 10), 20);
+      ctx.fillStyle = isPaving ? '#0f1115' : '#ffffff';
+      ctx.fillText(text, x1 + 5, py + 14);
+    }
+
+    if (lastQuality && lastQuality.warning) {
+      ctx.fillStyle = 'rgba(15, 17, 21, 0.80)';
+      ctx.fillRect(ox, oy + drawH - 24, drawW, 24);
+      ctx.fillStyle = '#facc15';
+      ctx.font = '600 12px system-ui, sans-serif';
+      ctx.fillText(lastQuality.warning.slice(0, 72), ox + 8, oy + drawH - 8);
+    }
+  }
+
+  function scheduleOverlay() {
+    if (!overlayRaf) overlayRaf = requestAnimationFrame(drawOverlay);
+  }
 
   async function startCamera() {
     if (stream) { stopCamera(); return; }
-    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: 'environment',
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+        frameRate: { ideal: 30 },
+      },
+      audio: false,
+    });
     const v = $('video');
     v.srcObject = stream;
     await v.play();
     $('cam').textContent = 'Disable camera';
     $('liveMetrics').textContent = 'Camera active';
-    if (!pollTimer) pollTimer = setInterval(poll, 900);
+    lastDetections = []; lastQuality = null; smoothedFps = 0; lastFrameDoneAt = 0;
+    scheduleOverlay();
+    if (!pollTimer) pollTimer = setInterval(poll, 1000);
+    window.addEventListener('resize', scheduleOverlay);
     loop();
   }
 
   function stopCamera() {
     clearTimeout(camTimer); camTimer = null;
+    if (activeAbort) { activeAbort.abort(); activeAbort = null; }
+    if (overlayRaf) { cancelAnimationFrame(overlayRaf); overlayRaf = null; }
+    window.removeEventListener('resize', scheduleOverlay);
     if (stream) stream.getTracks().forEach(t => t.stop());
     stream = null;
+    inFlight = false;
+    lastDetections = []; lastQuality = null;
+    clearOverlay();
     $('cam').textContent = 'Enable camera';
     $('liveMetrics').textContent = 'Camera off';
-    $('liveOverlay').classList.add('hidden');
-    $('video').classList.remove('hidden');
   }
 
   function loop() {
+    // Minimal yield between frames so UI stays responsive while keeping latency minimal
     camTimer = setTimeout(async () => {
       if (!stream) return;
       if (!inFlight) {
+        const myStream = stream;
         inFlight = true;
         const v = $('video');
+        let nextDelay = 15;
         if (v.videoWidth > 0 && v.videoHeight > 0) {
-          const c = document.createElement('canvas');
-          c.width = v.videoWidth; c.height = v.videoHeight;
-          c.getContext('2d').drawImage(v, 0, 0);
+          const imgsz = Number($('liveImgsz').value || 416);
+          const scale = Math.min(1, imgsz / v.videoWidth);
+          const cw = Math.max(1, Math.round(v.videoWidth * scale));
+          const ch = Math.max(1, Math.round(v.videoHeight * scale));
+          if (captureCanvas.width !== cw || captureCanvas.height !== ch) {
+            captureCanvas.width = cw;
+            captureCanvas.height = ch;
+          }
+          captureCtx.drawImage(v, 0, 0, cw, ch);
           const captured = Date.now() / 1000;
-          const blob = await new Promise(res => c.toBlob(res, 'image/jpeg', 0.72));
-          const fd = new FormData();
-          const wantObj = $('liveDetectToggle').checked;
-          const wantAnn = wantObj && $('liveAnnotateToggle').checked;
-          fd.append('frame', blob, 'f.jpg');
-          fd.append('seq', ++seq);
-          fd.append('width', c.width);
-          fd.append('height', c.height);
-          fd.append('captured_at', captured);
-          fd.append('detect_objects', wantObj ? '1' : '0');
-          fd.append('annotate', wantAnn ? '1' : '0');
-          const t0 = performance.now();
-          try {
-            const resp = await fetch('/api/navigation/frame', { method: 'POST', body: fd, credentials: 'same-origin' });
-            const j = await resp.json();
-            const rtt = Math.round(performance.now() - t0);
-            if (j.accepted) {
-              const cnt = (j.detections || []).length;
-              $('liveMetrics').textContent = `${j.detector || 'ok'} · ${j.latency_ms ?? rtt} ms · ${cnt} det`;
-              if (j.quality) {
-                $('liveQuality').textContent = j.quality.warning
-                  ? `⚠ ${j.quality.warning}`
-                  : `Quality: ${j.quality.status} (brightness ${j.quality.brightness}, sharpness ${j.quality.sharpness})`;
+          const blob = await new Promise(res => captureCanvas.toBlob(res, 'image/jpeg', 0.62));
+          if (blob && stream === myStream) {
+            const fd = new FormData();
+            const wantObj = $('liveDetectToggle').checked;
+            fd.append('frame', blob, 'f.jpg');
+            fd.append('seq', ++seq);
+            fd.append('width', cw);
+            fd.append('height', ch);
+            fd.append('captured_at', captured);
+            fd.append('detect_objects', wantObj ? '1' : '0');
+            fd.append('annotate', '0'); // overlay drawn locally at 60 FPS on <canvas>
+            fd.append('imgsz', String(imgsz));
+
+            const t0 = performance.now();
+            const controller = new AbortController();
+            activeAbort = controller;
+            const killer = setTimeout(() => controller.abort(), 2500);
+            try {
+              const resp = await fetch('/api/navigation/frame', {
+                method: 'POST',
+                body: fd,
+                credentials: 'same-origin',
+                signal: controller.signal,
+              });
+              const j = await resp.json();
+              if (stream !== myStream) return;
+              const rtt = Math.round(performance.now() - t0);
+              const now = performance.now();
+              if (lastFrameDoneAt > 0) {
+                const instFps = 1000 / Math.max(1, now - lastFrameDoneAt);
+                smoothedFps = smoothedFps ? smoothedFps * 0.7 + instFps * 0.3 : instFps;
               }
-              if (wantAnn && j.annotated_image) {
-                $('liveOverlay').src = j.annotated_image;
-                $('liveOverlay').classList.remove('hidden');
-                $('video').classList.add('hidden');
-              } else {
-                $('liveOverlay').classList.add('hidden');
-                $('video').classList.remove('hidden');
+              lastFrameDoneAt = now;
+              if (j.accepted) {
+                lastDetections = j.detections || [];
+                lastDetSize = { w: j.width || cw, h: j.height || ch };
+                lastQuality = j.quality || null;
+                scheduleOverlay();
+                const fpsTxt = smoothedFps ? ` · ${smoothedFps.toFixed(1)} FPS` : '';
+                $('liveMetrics').textContent = `${j.detector || 'ok'} · ${j.latency_ms ?? rtt} ms (RTT ${rtt})${fpsTxt} · ${lastDetections.length} det`;
+                if (j.quality) {
+                  $('liveQuality').textContent = j.quality.warning
+                    ? `⚠ ${j.quality.warning}`
+                    : `Quality: ${j.quality.status} (brightness ${j.quality.brightness}, sharpness ${j.quality.sharpness})`;
+                }
+                // Play ID-stamped alerts immediately instead of waiting for /events poll
+                if (j.alerts && j.alerts.length) {
+                  for (const ev of j.alerts) {
+                    if (ev.id !== undefined) since = Math.max(since, ev.id);
+                    showLog(ev);
+                    if (audioAlerts || ev.priority === 0 || ev.priority === 3) {
+                      scheduler.enqueue(ev);
+                    }
+                  }
+                }
               }
+            } catch (e) {
+              nextDelay = 150; // brief backoff on aborted/failed request
+            } finally {
+              clearTimeout(killer);
+              if (activeAbort === controller) activeAbort = null;
             }
-          } catch (e) {}
-          delay = (performance.now() - t0) > 650 ? 650 : 350;
+          }
         }
-        inFlight = false;
+        if (stream === myStream) {
+          inFlight = false;
+          camTimer = setTimeout(loop, nextDelay);
+        }
+        return;
       }
-      loop();
-    }, delay);
+      if (stream) loop();
+    }, 10);
   }
+
+  $('liveAnnotateToggle').onchange = scheduleOverlay;
 
   $('find').onclick = findRoute;
   $('start').onclick = startNav;
@@ -653,6 +822,7 @@
   $('setSpeed').oninput = () => { $('setSpeedVal').textContent = Number($('setSpeed').value).toFixed(2); };
   $('setVol').oninput = () => { $('setVolVal').textContent = Math.round(Number($('setVol').value) * 100); };
   $('setConf').oninput = () => { $('setConfVal').textContent = Number($('setConf').value).toFixed(2); };
+  $('setHfov').oninput = () => { $('setHfovVal').textContent = Math.round(Number($('setHfov').value)); };
 
   $('saveSettingsBtn').onclick = async () => {
     const r = await put('/api/auth/settings', {
@@ -661,6 +831,7 @@
       voice_volume: Number($('setVol').value),
       user_mode: $('setMode').value,
       conf_threshold: Number($('setConf').value),
+      camera_hfov: Number($('setHfov').value),
       encouragement: $('setEnc').checked,
       audio_alerts: $('setAudioAlerts').checked,
       high_contrast: $('setContrast').checked,

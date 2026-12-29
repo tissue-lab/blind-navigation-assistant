@@ -48,12 +48,14 @@ def analyze_image():
     only_nav = request.form.get("only_navigation", "0").lower() in ("1", "true", "yes")
 
     detector = guidance.get_obstacle_detector()
+    hfov = float(settings.get("camera_hfov", 70.0) or 70.0)
     try:
         res = detector.detect_bytes(
             image_bytes,
             conf_threshold=conf,
             include_heuristics=include_heur,
             only_navigation_relevant=only_nav,
+            hfov_deg=hfov,
         )
     except Exception as e:
         return jsonify({"error": f"could not decode image: {e}"}), 400

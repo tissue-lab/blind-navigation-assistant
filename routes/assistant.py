@@ -31,6 +31,8 @@ def chat():
         llm_config=current_app.config.get("DEEPSEEK_CONFIG"),
         publish_fn=guidance.bus.publish,
     )
+    if result.get("agent") == "settings":
+        guidance.invalidate_settings(uid)
     # Optionally push reply to guidance bus for voice playback
     if data.get("speak", False):
         guidance.bus.publish(uid, {"type": "assistant_reply", "text": result["reply"], "priority": 4})

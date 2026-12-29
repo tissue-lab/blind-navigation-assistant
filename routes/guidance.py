@@ -22,6 +22,25 @@ locations = LocationStore()
 sessions: Dict[int, NavigationManager] = {}
 alert_engine = ObstacleAlertEngine()
 _observer: VisionObserver = None
+_settings_cache: Dict[int, tuple] = {}  # uid -> (settings_dict, fetched_at)
+SETTINGS_CACHE_TTL_S = 5.0
+
+
+def invalidate_settings(uid: int = None) -> None:
+    if uid is None:
+        _settings_cache.clear()
+    else:
+        _settings_cache.pop(uid, None)
+
+
+def _get_cached_settings(uid: int) -> Dict:
+    now = time.time()
+    hit = _settings_cache.get(uid)
+    if hit and now - hit[1] < SETTINGS_CACHE_TTL_S:
+        return hit[0]
+    s = db.get_settings(uid)
+    _settings_cache[uid] = (s, now)
+    return s
 
 
 def get_observer() -> VisionObserver:
@@ -175,11 +194,14 @@ def frame():
     detect_objects = request.form.get("detect_objects", "0").lower() in ("1", "true", "yes")
     include_annotated = request.form.get("annotate", "0").lower() in ("1", "true", "yes")
 
-    settings = db.get_settings(uid)
+    settings = _get_cached_settings(uid)
     user_mode = settings.get("user_mode", "standard")
     conf = request.form.get("conf_threshold", type=float)
     if conf is None:
         conf = float(settings.get("conf_threshold", 0.35))
+    hfov = float(settings.get("camera_hfov", 70.0) or 70.0)
+    imgsz = request.form.get("imgsz", 416, type=int) or 416
+    imgsz = max(160, min(640, imgsz))
 
     result = get_observer().observe(
         f.read() if f else b"",
@@ -191,6 +213,8 @@ def frame():
         conf_threshold=conf,
         include_annotated=include_annotated,
         user_mode=user_mode,
+        imgsz=imgsz,
+        hfov_deg=hfov,
     )
     mgr = sessions.get(uid)
     if result.get("accepted"):
@@ -206,8 +230,8 @@ def frame():
                 context_version=ctx_ver,
             )
             if alerts:
-                bus.publish_many(uid, alerts)
-                result["alerts"] = alerts
+                # Return the ID-stamped events so client plays them immediately without duplicates on /events poll
+                result["alerts"] = bus.publish_many(uid, alerts)
     return jsonify(result)
 
 
