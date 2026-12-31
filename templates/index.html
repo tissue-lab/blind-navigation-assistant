@@ -6,7 +6,8 @@
   <title>ARIADNE – Blind Navigation Assistant</title>
   <link rel="stylesheet" href="/static/css/app.css">
 </head>
-<body data-authenticated="{{ '1' if session.get('user_id') else '0' }}">
+<body data-authenticated="{{ '1' if session.get('user_id') else '0' }}" data-max-gps-accuracy="{{ max_gps_accuracy }}"
+      data-local-speech="{{ '1' if local_speech_available else '0' }}">
 <main>
   <header class="topbar">
     <div class="brand">
@@ -94,6 +95,8 @@
           <button id="repeatBtn" class="secondary small" type="button">Repeat last</button>
           <button id="voiceCmdBtn" class="secondary small" type="button">🎤 Voice command</button>
         </div>
+        <p id="gpsStatus" class="muted" role="status"></p>
+        <p id="navMicStatus" class="muted" role="status"></p>
         <div class="row">
           <label class="switch-row"><input id="liveDetectToggle" type="checkbox" checked> Live object &amp; hazard detection</label>
           <label class="switch-row"><input id="liveAnnotateToggle" type="checkbox" checked> Show zone overlay</label>
@@ -105,8 +108,9 @@
             </select>
           </label>
           <span id="status" class="badge">Idle</span>
-          <span id="liveMetrics" class="badge">Camera off</span>
+          <span id="liveMetrics" class="badge" aria-describedby="cameraStatus">Camera off</span>
         </div>
+        <p id="cameraStatus" class="muted" role="status"></p>
       </section>
 
       <div class="grid-2">
@@ -181,7 +185,7 @@
             <div class="kpi"><div class="val" id="vidKpiClosest">-</div><div class="lbl">Closest Obstacle</div></div>
           </div>
           <div id="vidPlayerWrap" class="row" hidden>
-            <a id="vidDownload" class="badge info" target="_blank" rel="noopener">Open annotated MP4</a>
+            <a id="vidDownload" class="badge info" download>Download annotated MP4</a>
           </div>
           <div class="table-wrap">
             <table>
@@ -212,6 +216,7 @@
           <button id="chatMicBtn" class="secondary" type="button">🎤 Speak</button>
           <button id="chatSendBtn" type="button">Send</button>
         </div>
+        <p id="chatMicStatus" class="muted" role="status"></p>
       </section>
     </div>
 

@@ -20,8 +20,9 @@ def links():
             peer_id, peer_name, peer_role = r["family_user_id"], r["family_username"], r["family_role"]
         else:
             peer_id, peer_name, peer_role = r["user_id"], r["user_username"], r["user_role"]
-        loc = guidance.locations.latest(peer_id) or db.latest_location(peer_id)
-        mgr = guidance.sessions.get(peer_id)
+        is_accepted = r["status"] == "accepted"
+        loc = (guidance.locations.latest(peer_id) or db.latest_location(peer_id)) if is_accepted else None
+        mgr = guidance.sessions.get(peer_id) if is_accepted else None
         items.append({
             "link_id": r["id"],
             "peer_id": peer_id,
@@ -29,6 +30,7 @@ def links():
             "peer_role": peer_role,
             "relation": r["relation"],
             "status": r["status"],
+            "incoming": not is_accepted and r["family_user_id"] == uid,
             "latest_location": loc,
             "navigation_status": mgr.status() if mgr else {"active": False},
         })
@@ -40,6 +42,8 @@ def links():
 def link():
     uid = session["user_id"]
     data = request.get_json(silent=True) or {}
+    if any(data.get(field) is not None and not isinstance(data[field], str) for field in ("username", "relation")):
+        return jsonify({"error": "username and relation must be text"}), 400
     username = (data.get("username") or "").strip()
     relation = (data.get("relation") or "family").strip()[:30]
     if not username:
@@ -49,12 +53,16 @@ def link():
         return jsonify({"error": f"user '{username}' not found"}), 404
     if peer["id"] == uid:
         return jsonify({"error": "cannot link your own account"}), 400
-    me = db.get_user(uid)
-    if me["role"] == "family":
-        lnk = db.link_family(peer["id"], uid, relation=relation)
-    else:
-        lnk = db.link_family(uid, peer["id"], relation=relation)
+    lnk = db.request_family_link(uid, peer["id"], relation)
     return jsonify({"ok": True, "link": lnk, "peer_username": peer["username"]}), 201
+
+
+@bp.post("/link/<int:peer_id>/accept")
+@login_required
+def accept(peer_id: int):
+    if not db.accept_family_link(session["user_id"], peer_id):
+        return jsonify({"error": "No incoming link request from this account"}), 404
+    return jsonify({"ok": True})
 
 
 @bp.delete("/link/<int:peer_id>")
@@ -69,13 +77,15 @@ def unlink(peer_id: int):
 def send_message():
     uid = session["user_id"]
     data = request.get_json(silent=True) or {}
+    if data.get("text") is not None and not isinstance(data["text"], str):
+        return jsonify({"error": "message must be text"}), 400
     text = (data.get("text") or "").strip()
     recipient_id = data.get("recipient_id")
     if not text:
         return jsonify({"error": "message text required"}), 400
     try:
         recipient_id = int(recipient_id)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return jsonify({"error": "recipient_id required"}), 400
     if not db.is_family_linked(uid, recipient_id):
         return jsonify({"error": "accounts are not linked"}), 403

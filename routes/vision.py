@@ -109,15 +109,15 @@ def analyze_video():
 
     uploads_dir = current_app.config.get("UPLOAD_FOLDER", "uploads")
     os.makedirs(uploads_dir, exist_ok=True)
-    token = uuid.uuid4().hex[:12]
+    uid = session["user_id"]
+    token = uuid.uuid4().hex
     in_path = os.path.join(uploads_dir, f"in_{token}{ext}")
-    out_name = f"annotated_{token}.mp4"
+    out_name = f"annotated_{uid}_{token}.mp4"
     out_path = os.path.join(uploads_dir, out_name)
     f.save(in_path)
 
-    uid = session["user_id"]
     settings = db.get_settings(uid)
-    stride = request.form.get("frame_stride", 5, type=int) or 5
+    stride = min(30, max(1, request.form.get("frame_stride", 5, type=int) or 5))
     max_frames = min(200, max(5, request.form.get("max_frames", 60, type=int) or 60))
     conf = request.form.get("conf_threshold", type=float)
     if conf is None:
@@ -134,6 +134,8 @@ def analyze_video():
             user_mode=settings.get("user_mode", "standard"),
         )
     except Exception as e:
+        if os.path.isfile(out_path):
+            os.remove(out_path)
         return jsonify({"error": f"video analysis failed: {e}"}), 400
     finally:
         try:
@@ -151,5 +153,7 @@ def analyze_video():
 @login_required
 def serve_upload(filename: str):
     safe = os.path.basename(filename)
+    if not safe.startswith(f"annotated_{session['user_id']}_") or not safe.endswith(".mp4"):
+        return jsonify({"error": "video not found"}), 404
     uploads_dir = os.path.abspath(current_app.config.get("UPLOAD_FOLDER", "uploads"))
     return send_from_directory(uploads_dir, safe)

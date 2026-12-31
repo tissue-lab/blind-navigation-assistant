@@ -6,7 +6,8 @@
   const esc = v => String(v ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
   const api = (url, opt = {}) =>
     fetch(url, Object.assign({ credentials: 'same-origin' }, opt))
-      .then(async r => ({ ok: r.ok, status: r.status, data: await r.json().catch(() => ({})) }));
+      .then(async r => ({ ok: r.ok, status: r.status, data: await r.json().catch(() => ({})) }))
+      .catch(() => ({ ok: false, status: 0, data: { error: 'Server unreachable. Please try again.' } }));
   const post = (url, body) =>
     api(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const put = (url, body) =>
@@ -22,12 +23,13 @@
     speak(text, ev, done) {
       if (!('speechSynthesis' in window)) { done(); return; }
       const u = new SpeechSynthesisUtterance(text);
-      u.rate = rate;
-      u.volume = volume;
-      u.onend = u.onerror = () => {
+      u.rate = ev.rate ?? rate;
+      u.volume = ev.volume ?? volume;
+      u.onend = () => {
         done();
         if (ev.id) post('/api/navigation/receipt', { event_id: ev.id, status: 'played' });
       };
+      u.onerror = done;
       speechSynthesis.speak(u);
     },
     cancel() { if ('speechSynthesis' in window) speechSynthesis.cancel(); },
@@ -67,11 +69,13 @@
   }
 
   // ---- tabs ----
+  const tabs = Array.from(document.querySelectorAll('.tab-btn'));
   function switchTab(name) {
-    document.querySelectorAll('.tab-btn').forEach(btn => {
+    tabs.forEach(btn => {
       const active = btn.dataset.tab === name;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', String(active));
+      btn.tabIndex = active ? 0 : -1;
     });
     document.querySelectorAll('.tabpanel').forEach(panel => {
       panel.hidden = panel.id !== `tab-${name}`;
@@ -80,8 +84,24 @@
     if (name === 'assistant') loadChatHistory();
     if (name === 'eval') { loadChecklist(); loadEvalHistory(); loadFeedback(); }
   }
-  document.querySelectorAll('.tab-btn').forEach(b => {
+  tabs.forEach((b, index) => {
+    b.id = `button-${b.dataset.tab}`;
+    b.setAttribute('aria-controls', `tab-${b.dataset.tab}`);
+    $(`tab-${b.dataset.tab}`).setAttribute('aria-labelledby', b.id);
+    b.tabIndex = index === 0 ? 0 : -1;
     b.onclick = () => switchTab(b.dataset.tab);
+    b.onkeydown = e => {
+      const target = {
+        ArrowLeft: (index + tabs.length - 1) % tabs.length,
+        ArrowRight: (index + 1) % tabs.length,
+        Home: 0,
+        End: tabs.length - 1,
+      }[e.key];
+      if (target === undefined) return;
+      e.preventDefault();
+      tabs[target].focus();
+      switchTab(tabs[target].dataset.tab);
+    };
   });
 
   // ---- header controls ----
@@ -93,21 +113,50 @@
   };
   $('contrastBtn').onclick = async () => {
     const next = !document.body.classList.contains('high-contrast');
+    const owner = me;
+    $('contrastBtn').disabled = true;
+    const r = await put('/api/auth/settings', { high_contrast: next });
+    $('contrastBtn').disabled = false;
+    if (me !== owner) return;
+    if (!r.ok) return alert(r.data.error || 'Could not change contrast');
     document.body.classList.toggle('high-contrast', next);
     $('contrastBtn').setAttribute('aria-pressed', String(next));
     $('setContrast').checked = next;
-    await put('/api/auth/settings', { high_contrast: next });
   };
   $('repeatBtn').onclick = () => {
-    if (!scheduler.repeatLast()) alert('Nothing spoken yet.');
+    if (!scheduler.repeatLast()) alert(scheduler.muted ? 'Audio is muted.' : 'Nothing spoken yet.');
   };
   $('logoutBtn').onclick = async () => {
-    await stopNav(true);
-    await post('/api/auth/logout', {});
+    await stopInputs();
+    cancelListening();
+    const r = await post('/api/auth/logout', {});
+    if (!r.ok) return alert(r.data.error || 'Sign out failed');
     me = null;
+    clearInterval(pollTimer);
+    pollTimer = null;
+    scheduler.reset();
+    $('muteBtn').textContent = 'Audio: On';
+    $('muteBtn').setAttribute('aria-pressed', 'false');
+    lastSummary = '';
+    $('imgPreview').removeAttribute('src');
+    $('imgPreview').classList.add('hidden');
+    $('imgEmpty').classList.remove('hidden');
+    $('imgSummaryBox').classList.add('hidden');
+    $('imgSummaryText').textContent = '';
+    $('imgKpis').hidden = $('detTable').hidden = $('vidResult').hidden = true;
+    $('detTableBody').replaceChildren();
+    $('vidTimelineBody').replaceChildren();
+    $('vidDownload').removeAttribute('href');
+    for (const id of ['chatLog', 'familyLinks', 'familyMessages', 'msgRecipient', 'log']) $(id).replaceChildren();
+    for (const id of ['dest', 'password', 'resetToken', 'resetNewPassword', 'chatInput', 'msgText', 'imgFile', 'vidFile']) $(id).value = '';
+    $('route').value = defaultRoute;
+    for (const id of ['resetMsg', 'routeInfo', 'vidStatus', 'status', 'settingsMsg', 'navMicStatus', 'chatMicStatus']) $(id).textContent = '';
+    $('forgotBox').hidden = true;
+    switchTab('nav');
     $('workspace').hidden = true;
     $('headerActions').hidden = true;
     $('auth').hidden = false;
+    $('username').focus();
   };
 
   // ---- detector status ----
@@ -123,12 +172,16 @@
   // ---- auth ----
   async function enterApp(userData) {
     me = userData;
+    since = 0;
+    immediateIds.clear();
     $('auth').hidden = true;
     $('workspace').hidden = false;
     $('headerActions').hidden = false;
     $('userBadge').textContent = `${me.username} (${me.role})`;
     applySettings(me.settings);
     refreshDetectorStatus();
+    clearInterval(pollTimer);
+    pollTimer = setInterval(poll, 800);
   }
 
   async function doAuth(kind) {
@@ -152,6 +205,7 @@
 
   $('forgotToggle').onclick = () => { $('forgotBox').hidden = !$('forgotBox').hidden; };
   $('requestResetBtn').onclick = async () => {
+    $('resetToken').value = '';
     const r = await post('/api/auth/forgot-password', { username: $('forgotUser').value.trim() });
     if (!r.ok) return ($('resetMsg').textContent = r.data.error || 'Error');
     if (r.data.dev_reset_token) {
@@ -167,6 +221,7 @@
       new_password: $('resetNewPassword').value,
     });
     $('resetMsg').textContent = r.ok ? r.data.message : (r.data.error || 'Failed');
+    if (r.ok) $('resetToken').value = $('resetNewPassword').value = '';
   };
 
   // Auto-resume session if already logged in (avoids unnecessary 401 on fresh landing page)
@@ -175,46 +230,117 @@
   }
 
   // ---- navigation session ----
-  let since = 0, pollTimer = null, watchId = null;
+  const defaultRoute = $('route').value;
+  let since = 0, pollTimer = null, watchId = null, polling = false, routeRevision = 0;
+  let pendingStart = null;
+  const immediateIds = new Set();
+  const gpsOptions = { enableHighAccuracy: true, maximumAge: 1000, timeout: 15000 };
+  const maxGpsAccuracy = Number(document.body.dataset.maxGpsAccuracy);
 
-  async function startNav() {
-    let steps;
-    try { steps = JSON.parse($('route').value); } catch (e) { return alert('Route JSON is invalid'); }
-    const r = await post('/api/navigation/start', { steps });
-    if (!r.ok) return alert(r.data.error || 'Could not start navigation');
-    since = 0;
-    clearInterval(pollTimer);
-    scheduler.enqueue({ type: 'test', text: 'Guidance audio enabled.', priority: 5 });
-    pollTimer = setInterval(poll, 800);
-    if ('geolocation' in navigator) {
-      if (watchId !== null) navigator.geolocation.clearWatch(watchId);
-      watchId = navigator.geolocation.watchPosition(
-        p => post('/api/navigation/position', {
-          lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy,
-        }),
-        err => showLog({ priority: 0, text: 'GPS error: ' + err.message }),
-        { enableHighAccuracy: true, maximumAge: 1000 });
-    }
+  function gpsError(error) {
+    if (error.code === 1) return 'Location access is blocked. Allow location for this site and check Windows or phone location settings.';
+    if (error.code === 2) return 'This device could not determine its location. Check that location services are on, then try again.';
+    if (error.code === 3) return 'No location fix arrived in time. Try again where the device can get a better signal.';
+    return error.message || 'This browser cannot access location.';
   }
 
-  async function stopNav(silent = false) {
-    clearInterval(pollTimer); pollTimer = null;
+  function reportPosition(position) {
+    const { latitude: lat, longitude: lng, accuracy } = position.coords;
+    $('gpsStatus').textContent = accuracy > maxGpsAccuracy
+      ? `Location is too imprecise for guidance (${Math.round(accuracy)} m reported).`
+      : `Location available (reported accuracy ${Math.round(accuracy)} m).`;
+    return post('/api/navigation/position', { lat, lng, accuracy });
+  }
+
+  function startNav() {
+    let steps;
+    try { steps = JSON.parse($('route').value); } catch (e) { return alert('Route JSON is invalid'); }
+    if (!Array.isArray(steps) || !steps.length) return alert('Find a walking route or enter route steps first.');
+    if (!navigator.geolocation) {
+      $('gpsStatus').textContent = 'This browser cannot access location.';
+      return;
+    }
+    const attempt = {};
+    pendingStart = attempt;
+    $('start').disabled = true;
+    $('gpsStatus').textContent = 'Getting a location fix before starting navigation…';
+    navigator.geolocation.getCurrentPosition(async position => {
+      if (pendingStart !== attempt) return;
+      const accuracy = position.coords.accuracy;
+      if (!Number.isFinite(accuracy) || accuracy > maxGpsAccuracy) {
+        pendingStart = null;
+        $('start').disabled = false;
+        $('gpsStatus').textContent = Number.isFinite(accuracy)
+          ? `Location is too imprecise to start navigation (${Math.round(accuracy)} m reported, ${maxGpsAccuracy} m required). Try again with a better signal.`
+          : 'The device did not report location accuracy. Try again with a better signal.';
+        return;
+      }
+      attempt.request = post('/api/navigation/start', { steps });
+      const r = await attempt.request;
+      if (pendingStart !== attempt) return;
+      pendingStart = null;
+      $('start').disabled = false;
+      if (!r.ok) {
+        $('gpsStatus').textContent = r.data.error || 'Could not start navigation.';
+        return;
+      }
+      routeRevision++;
+      scheduler.resetRoute();
+      if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+      let lastFix = position.timestamp;
+      reportPosition(position);
+      watchId = navigator.geolocation.watchPosition(fix => {
+        if (fix.timestamp <= lastFix) return;
+        lastFix = fix.timestamp;
+        reportPosition(fix);
+      }, error => {
+        const message = gpsError(error);
+        if ($('gpsStatus').textContent !== message) showLog({ priority: 0, text: message });
+        $('gpsStatus').textContent = message;
+      }, gpsOptions);
+    }, error => {
+      if (pendingStart !== attempt) return;
+      pendingStart = null;
+      $('start').disabled = false;
+      $('gpsStatus').textContent = gpsError(error);
+    }, gpsOptions);
+  }
+
+  async function stopInputs() {
+    const starting = pendingStart;
+    pendingStart = null;
+    $('start').disabled = false;
+    $('gpsStatus').textContent = '';
     stopCamera();
     if (watchId !== null && 'geolocation' in navigator) {
       navigator.geolocation.clearWatch(watchId);
       watchId = null;
     }
-    if (!silent) await post('/api/navigation/stop', {});
+    if (starting?.request) await starting.request;
+  }
+
+  async function stopNav() {
+    await stopInputs();
+    const r = await post('/api/navigation/stop', {});
+    if (!r.ok) return alert(r.data.error || 'Could not stop navigation');
+    routeRevision++;
+    scheduler.resetRoute();
     $('status').textContent = 'Idle';
   }
 
   async function poll() {
+    if (polling || !me) return;
+    const owner = me, revision = routeRevision;
+    polling = true;
     const r = await api('/api/navigation/events?since=' + since);
-    if (!r.ok) return;
+    polling = false;
+    if (!r.ok || me !== owner || revision !== routeRevision) return;
     for (const ev of r.data.events || []) {
       since = Math.max(since, ev.id);
+      if (immediateIds.delete(ev.id)) continue;
       showLog(ev);
       if (audioAlerts || ev.priority === 0 || ev.priority === 3) {
+        ev.age_ms = (r.data.server_time - ev.created_at) * 1000;
         scheduler.enqueue(ev);
       }
     }
@@ -238,12 +364,12 @@
       $('route').value = JSON.stringify(r.data.steps, null, 2);
       const km = (r.data.distance_m / 1000).toFixed(2), min = Math.round(r.data.duration_s / 60);
       $('routeInfo').textContent = `${r.data.destination.label} — ${km} km, about ${min} min, ${r.data.steps.length} steps. Press Start navigation.`;
-    }, err => { $('routeInfo').textContent = 'Location error: ' + err.message; },
-    { enableHighAccuracy: true, timeout: 15000 });
+    }, error => { $('routeInfo').textContent = gpsError(error); }, gpsOptions);
   }
 
   // ---- live camera: native 30-60 FPS <video> + transparent <canvas> overlay + low-latency JSON detection ----
   let stream = null, seq = 0, camTimer = null, inFlight = false, activeAbort = null;
+  let cameraRequest = null;
   let lastDetections = [], lastDetSize = { w: 0, h: 0 }, lastQuality = null, overlayRaf = null;
   let smoothedFps = 0, lastFrameDoneAt = 0;
   const captureCanvas = document.createElement('canvas');
@@ -354,8 +480,9 @@
   }
 
   async function startCamera() {
-    if (stream) { stopCamera(); return; }
-    stream = await navigator.mediaDevices.getUserMedia({
+    if (stream || cameraRequest) { stopCamera(); return; }
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('Camera access requires a supported browser and HTTPS or localhost.');
+    const request = navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: 'environment',
         width: { ideal: 640 },
@@ -364,30 +491,51 @@
       },
       audio: false,
     });
-    const v = $('video');
-    v.srcObject = stream;
-    await v.play();
+    cameraRequest = request;
+    $('cam').textContent = 'Cancel camera';
+    $('cameraStatus').textContent = 'Waiting for camera. Allow access in the browser if prompted.';
+    try {
+      const acquired = await request;
+      if (cameraRequest !== request) {
+        acquired.getTracks().forEach(track => track.stop());
+        return;
+      }
+      stream = acquired;
+      const v = $('video');
+      v.srcObject = stream;
+      await v.play();
+    } catch (error) {
+      if (cameraRequest !== request) return;
+      stopCamera();
+      throw error;
+    }
+    if (cameraRequest !== request) return;
+    cameraRequest = null;
     $('cam').textContent = 'Disable camera';
     $('liveMetrics').textContent = 'Camera active';
+    $('cameraStatus').textContent = 'Camera active.';
     lastDetections = []; lastQuality = null; smoothedFps = 0; lastFrameDoneAt = 0;
     scheduleOverlay();
-    if (!pollTimer) pollTimer = setInterval(poll, 1000);
     window.addEventListener('resize', scheduleOverlay);
     loop();
   }
 
   function stopCamera() {
+    cameraRequest = null;
     clearTimeout(camTimer); camTimer = null;
     if (activeAbort) { activeAbort.abort(); activeAbort = null; }
     if (overlayRaf) { cancelAnimationFrame(overlayRaf); overlayRaf = null; }
     window.removeEventListener('resize', scheduleOverlay);
     if (stream) stream.getTracks().forEach(t => t.stop());
     stream = null;
+    $('video').srcObject = null;
     inFlight = false;
     lastDetections = []; lastQuality = null;
     clearOverlay();
     $('cam').textContent = 'Enable camera';
     $('liveMetrics').textContent = 'Camera off';
+    $('cameraStatus').textContent = '';
+    $('liveQuality').textContent = '';
   }
 
   function loop() {
@@ -415,7 +563,8 @@
             const fd = new FormData();
             const wantObj = $('liveDetectToggle').checked;
             fd.append('frame', blob, 'f.jpg');
-            fd.append('seq', ++seq);
+            seq = Math.max(seq + 1, Date.now());
+            fd.append('seq', seq);
             fd.append('width', cw);
             fd.append('height', ch);
             fd.append('captured_at', captured);
@@ -458,7 +607,8 @@
                 // Play ID-stamped alerts immediately instead of waiting for /events poll
                 if (j.alerts && j.alerts.length) {
                   for (const ev of j.alerts) {
-                    if (ev.id !== undefined) since = Math.max(since, ev.id);
+                    if (ev.id <= since || immediateIds.has(ev.id)) continue;
+                    immediateIds.add(ev.id);
                     showLog(ev);
                     if (audioAlerts || ev.priority === 0 || ev.priority === 3) {
                       scheduler.enqueue(ev);
@@ -488,8 +638,14 @@
 
   $('find').onclick = findRoute;
   $('start').onclick = startNav;
-  $('stop').onclick = () => stopNav(false);
-  $('cam').onclick = () => startCamera().catch(e => alert('Camera: ' + e.message));
+  $('stop').onclick = stopNav;
+  $('cam').onclick = () => startCamera().catch(error => {
+    $('cameraStatus').textContent = error.name === 'NotAllowedError'
+      ? 'Camera access is blocked. Allow camera access for this site and check device privacy settings.'
+      : error.name === 'NotReadableError'
+        ? 'The camera could not start. Close other apps using it, then try again.'
+        : `Camera: ${error.message}`;
+  });
 
   // ---- image upload & snapshot analysis ----
   function renderImageResult(d) {
@@ -548,10 +704,12 @@
     c.width = v.videoWidth; c.height = v.videoHeight;
     c.getContext('2d').drawImage(v, 0, 0);
     const blob = await new Promise(res => c.toBlob(res, 'image/jpeg', 0.9));
-    analyzeBlob(blob, 'snapshot.jpg');
+    if (!blob) return alert('Could not capture a camera frame.');
+    await analyzeBlob(blob, 'snapshot.jpg');
   };
   $('speakSummaryBtn').onclick = () => {
-    if (lastSummary) scheduler.enqueue({ text: lastSummary, priority: 4 });
+    if (!lastSummary) return alert('Analyze an image first.');
+    if (!scheduler.enqueue({ text: lastSummary, priority: 4 })) alert('Audio is muted.');
   };
 
   // ---- recorded video analysis ----
@@ -590,19 +748,150 @@
   };
 
   // ---- speech recognition helper ----
-  function listenOnce(onText) {
+  let activeRecognition = null;
+  const localSpeechAvailable = document.body.dataset.localSpeech === '1';
+  let preferLocalSpeech = false;
+
+  function wavClip(samples, length) {
+    const data = new DataView(new ArrayBuffer(44 + length * 2));
+    for (const [offset, label] of [[0, 'RIFF'], [8, 'WAVEfmt '], [36, 'data']]) {
+      for (let i = 0; i < label.length; i++) data.setUint8(offset + i, label.charCodeAt(i));
+    }
+    data.setUint32(4, 36 + length * 2, true);
+    data.setUint32(16, 16, true);
+    data.setUint16(20, 1, true);
+    data.setUint16(22, 1, true);
+    data.setUint32(24, 16000, true);
+    data.setUint32(28, 32000, true);
+    data.setUint16(32, 2, true);
+    data.setUint16(34, 16, true);
+    data.setUint32(40, length * 2, true);
+    for (let i = 0; i < length; i++) {
+      const sample = Math.max(-1, Math.min(1, samples[i]));
+      data.setInt16(44 + i * 2, sample * (sample < 0 ? 32768 : 32767), true);
+    }
+    return new Blob([data], { type: 'audio/wav' });
+  }
+
+  async function listenLocally(status, onText) {
+    let context, stream, worklet, timer;
+    const controller = new AbortController();
+    function release() {
+      clearTimeout(timer);
+      if (worklet) worklet.port.onmessage = null;
+      if (stream) stream.getTracks().forEach(track => track.stop());
+      if (context && context.state !== 'closed') context.close().catch(() => {});
+    }
+    const session = { status, recognizer: { abort() { controller.abort(); release(); } } };
+    activeRecognition = session;
+    status.textContent = 'Starting microphone. Allow access if prompted.';
+    try {
+      context = new AudioContext({ sampleRate: 16000 });
+      await context.resume();
+      const acquired = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = acquired;
+      if (activeRecognition !== session) { release(); return; }
+      await context.audioWorklet.addModule('/static/js/microphone_worklet.js');
+      if (activeRecognition !== session) return;
+      worklet = new AudioWorkletNode(context, 'microphone-capture');
+      const silentOutput = context.createGain();
+      silentOutput.gain.value = 0;
+      context.createMediaStreamSource(stream).connect(worklet).connect(silentOutput).connect(context.destination);
+      const samples = new Float32Array(64000);
+      let length = 0;
+      worklet.port.onmessage = ({ data }) => {
+        const chunk = data.subarray(0, samples.length - length);
+        samples.set(chunk, length);
+        length += chunk.length;
+      };
+      status.textContent = 'Listening locally…';
+      timer = setTimeout(async () => {
+        release();
+        status.textContent = 'Recognizing speech on this computer…';
+        const r = await api('/api/assistant/transcribe-local', {
+          method: 'POST', body: wavClip(samples, length), signal: controller.signal,
+        });
+        if (activeRecognition !== session) return;
+        activeRecognition = null;
+        status.textContent = r.ok ? 'Voice input received.' : r.data.error || 'Could not recognize speech.';
+        if (r.ok) onText(r.data.text);
+      }, 4000);
+    } catch (error) {
+      release();
+      if (activeRecognition !== session) return;
+      activeRecognition = null;
+      status.textContent = error.name === 'NotAllowedError'
+        ? 'Microphone access is blocked. Allow it for this site and try again.'
+        : 'Local microphone capture failed. You can type a command instead.';
+    }
+  }
+
+  function cancelListening() {
+    if (!activeRecognition) return;
+    const { recognizer, status } = activeRecognition;
+    activeRecognition = null;
+    status.textContent = 'Voice input cancelled.';
+    recognizer.abort?.();
+  }
+
+  function listenOnce(status, onText) {
+    if (activeRecognition) {
+      cancelListening();
+      return;
+    }
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) return alert('Speech recognition is not supported in this browser (try Chrome/Edge).');
+    if (localSpeechAvailable && (preferLocalSpeech || !SR)) {
+      listenLocally(status, onText);
+      return;
+    }
+    if (!SR) {
+      status.textContent = 'Speech recognition is unavailable in this browser. Try Chrome or Edge, or type in Voice Assistant.';
+      return;
+    }
     const rec = new SR();
+    activeRecognition = { recognizer: rec, status };
+    status.textContent = 'Starting microphone. Allow access if prompted.';
     rec.lang = 'en-US';
     rec.interimResults = false;
     rec.maxAlternatives = 1;
+    rec.onaudiostart = () => {
+      if (activeRecognition?.recognizer === rec) status.textContent = 'Listening…';
+    };
     rec.onresult = e => {
+      if (activeRecognition?.recognizer !== rec) return;
+      activeRecognition = null;
       const transcript = e.results[0][0].transcript;
+      status.textContent = 'Voice input received.';
       onText(transcript);
     };
-    rec.onerror = e => alert('Voice input error: ' + e.error);
-    rec.start();
+    rec.onerror = e => {
+      if (activeRecognition?.recognizer !== rec) return;
+      activeRecognition = null;
+      if (localSpeechAvailable && (e.error === 'network' || e.error === 'service-not-allowed')) {
+        preferLocalSpeech = true;
+        status.textContent = 'Browser speech service unavailable. Press the microphone again to use local Windows recognition.';
+        return;
+      }
+      const messages = {
+        'not-allowed': 'Microphone access is blocked. Allow it for this site and try again.',
+        'service-not-allowed': 'This browser is blocking its speech recognition service. You can type a command instead.',
+        'audio-capture': 'The browser could not open the microphone. Check that it is connected and available.',
+        'no-speech': 'No speech detected. Try again and speak after Listening appears.',
+        network: 'The browser speech service could not connect. Try again or type a command.',
+      };
+      status.textContent = messages[e.error] || `Voice input error: ${e.error}`;
+    };
+    rec.onend = () => {
+      if (activeRecognition?.recognizer !== rec) return;
+      activeRecognition = null;
+      status.textContent = 'No speech was recognized. Try again or type a command.';
+    };
+    try {
+      rec.start();
+    } catch (error) {
+      activeRecognition = null;
+      status.textContent = `Could not start voice input: ${error.message}`;
+    }
   }
 
   // ---- multi-agent assistant ----
@@ -634,7 +923,12 @@
       $('route').value = JSON.stringify(r.data.data.route.steps, null, 2);
       $('routeInfo').textContent = `Loaded route to ${r.data.data.route.destination.label}`;
     }
-    if (r.data.data && r.data.data.action === 'stop_navigation') stopNav(false);
+    if (r.data.data && r.data.data.action === 'stop_navigation') {
+      await stopInputs();
+      routeRevision++;
+      scheduler.resetRoute();
+      $('status').textContent = 'Idle';
+    }
   }
 
   $('chatSendBtn').onclick = () => {
@@ -643,8 +937,8 @@
     sendAssistantMessage(txt, true);
   };
   $('chatInput').onkeydown = e => { if (e.key === 'Enter') $('chatSendBtn').click(); };
-  $('chatMicBtn').onclick = () => listenOnce(t => { $('chatInput').value = t; sendAssistantMessage(t, true); });
-  $('voiceCmdBtn').onclick = () => listenOnce(t => sendAssistantMessage(t, true));
+  $('chatMicBtn').onclick = () => listenOnce($('chatMicStatus'), t => { $('chatInput').value = ''; sendAssistantMessage(t, true); });
+  $('voiceCmdBtn').onclick = () => listenOnce($('navMicStatus'), t => sendAssistantMessage(t, true));
   document.querySelectorAll('.chip[data-prompt]').forEach(ch => {
     ch.onclick = () => sendAssistantMessage(ch.dataset.prompt, true);
   });
@@ -660,10 +954,13 @@
         box.innerHTML = '<p class="muted">No linked accounts yet.</p>';
       }
       for (const l of linksRes.data.links) {
-        const opt = document.createElement('option');
-        opt.value = l.peer_id;
-        opt.textContent = `${l.peer_username} (${l.relation})`;
-        sel.appendChild(opt);
+        const accepted = l.status === 'accepted';
+        if (accepted) {
+          const opt = document.createElement('option');
+          opt.value = l.peer_id;
+          opt.textContent = `${l.peer_username} (${l.relation})`;
+          sel.appendChild(opt);
+        }
         const loc = l.latest_location;
         const locHtml = loc
           ? `GPS: ${Number(loc.lat).toFixed(5)}, ${Number(loc.lng).toFixed(5)} ` +
@@ -672,13 +969,32 @@
         const div = document.createElement('div');
         div.className = 'kpi';
         div.style.marginBottom = '8px';
+        const details = accepted ? `${locHtml} · Nav: ${l.navigation_status.active ? 'active' : 'idle'}`
+          : l.incoming ? 'Incoming link request. Accept to share location and messages.' : 'Waiting for approval';
         div.innerHTML = `<strong>${esc(l.peer_username)}</strong> <span class="badge">${esc(l.relation)}</span> <span class="badge">${esc(l.peer_role)}</span>
-          <div class="muted" style="margin-top:4px">${locHtml} · Nav: ${l.navigation_status.active ? 'active' : 'idle'}</div>`;
+          <div class="muted" style="margin-top:4px">${details}</div>`;
+        if (l.incoming) {
+          const accept = document.createElement('button');
+          accept.type = 'button';
+          accept.className = 'small';
+          accept.textContent = 'Accept';
+          accept.onclick = async () => {
+            const r = await post(`/api/family/link/${l.peer_id}/accept`, {});
+            if (!r.ok) return alert(r.data.error || 'Could not accept link request');
+            loadFamily();
+          };
+          div.appendChild(accept);
+        }
         const rm = document.createElement('button');
+        rm.type = 'button';
         rm.className = 'secondary small';
-        rm.textContent = 'Unlink';
+        rm.textContent = accepted ? 'Unlink' : l.incoming ? 'Decline' : 'Cancel request';
         rm.style.marginTop = '6px';
-        rm.onclick = async () => { await del(`/api/family/link/${l.peer_id}`); loadFamily(); };
+        rm.onclick = async () => {
+          const r = await del(`/api/family/link/${l.peer_id}`);
+          if (!r.ok) return alert(r.data.error || 'Could not remove link');
+          loadFamily();
+        };
         div.appendChild(rm);
         box.appendChild(div);
       }
@@ -841,8 +1157,13 @@
     $('settingsMsg').textContent = 'Settings saved.';
   };
   $('testVoiceBtn').onclick = () => {
-    rate = Number($('setSpeed').value);
-    volume = Number($('setVol').value);
-    scheduler.enqueue({ text: 'ARIADNE voice check. Person detected ahead, about two meters.', priority: 4 });
+    if (!('speechSynthesis' in window)) return alert('Speech output is unavailable in this browser.');
+    const queued = scheduler.enqueue({
+      text: 'ARIADNE voice check. Person detected ahead, about two meters.',
+      priority: 4,
+      rate: Number($('setSpeed').value),
+      volume: Number($('setVol').value),
+    });
+    if (!queued) alert('Audio is muted.');
   };
 })();

@@ -226,6 +226,32 @@ def unlink_family(user_id: int, peer_id: int) -> None:
         )
 
 
+def request_family_link(user_id: int, peer_id: int, relation: str) -> Dict:
+    with connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        existing = c.execute(
+            """SELECT * FROM family_links
+               WHERE (user_id=? AND family_user_id=?) OR (user_id=? AND family_user_id=?)""",
+            (user_id, peer_id, peer_id, user_id),
+        ).fetchone()
+        if existing:
+            return dict(existing)
+        cur = c.execute(
+            "INSERT INTO family_links (user_id, family_user_id, relation, status) VALUES (?,?,?,'pending')",
+            (user_id, peer_id, relation),
+        )
+        return dict(c.execute("SELECT * FROM family_links WHERE id=?", (cur.lastrowid,)).fetchone())
+
+
+def accept_family_link(user_id: int, peer_id: int) -> bool:
+    with connect() as c:
+        result = c.execute(
+            "UPDATE family_links SET status='accepted' WHERE user_id=? AND family_user_id=? AND status='pending'",
+            (peer_id, user_id),
+        )
+        return result.rowcount > 0
+
+
 def get_family_links(user_id: int) -> List[Dict]:
     with connect() as c:
         rows = c.execute(
@@ -245,7 +271,7 @@ def is_family_linked(user_a: int, user_b: int) -> bool:
     with connect() as c:
         row = c.execute(
             """SELECT 1 FROM family_links
-               WHERE (user_id=? AND family_user_id=?) OR (user_id=? AND family_user_id=?)""",
+               WHERE status='accepted' AND ((user_id=? AND family_user_id=?) OR (user_id=? AND family_user_id=?))""",
             (user_a, user_b, user_b, user_a),
         ).fetchone()
         return row is not None

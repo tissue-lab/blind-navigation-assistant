@@ -19,6 +19,8 @@ def _hash_token(token: str) -> str:
 @bp.post("/register")
 def register():
     data = request.get_json(silent=True) or {}
+    if any(data.get(field) is not None and not isinstance(data[field], str) for field in ("username", "password", "email")):
+        return jsonify({"error": "username, password and email must be text"}), 400
     username = (data.get("username") or "").strip()
     password = data.get("password") or ""
     if len(username) < 3 or len(password) < 6:
@@ -34,6 +36,8 @@ def register():
 @bp.post("/login")
 def login():
     data = request.get_json(silent=True) or {}
+    if any(data.get(field) is not None and not isinstance(data[field], str) for field in ("username", "password")):
+        return jsonify({"error": "username and password must be text"}), 400
     user = db.get_user_by_username((data.get("username") or "").strip())
     if not user or not check_password_hash(user["password_hash"], data.get("password") or ""):
         return jsonify({"error": "invalid credentials"}), 401
@@ -44,6 +48,10 @@ def login():
 
 @bp.post("/logout")
 def logout():
+    uid = session.get("user_id")
+    if uid is not None:
+        from routes import guidance
+        guidance.stop_session(uid, announce=False)
     session.clear()
     return jsonify({"ok": True})
 
@@ -105,11 +113,13 @@ def update_settings():
 def forgot_password():
     """Issue a time-limited reset token; sends SMTP email if configured, else returns preview in dev mode."""
     data = request.get_json(silent=True) or {}
+    if data.get("username") is not None and not isinstance(data["username"], str):
+        return jsonify({"error": "username must be text"}), 400
     username = (data.get("username") or "").strip()
     user = db.get_user_by_username(username) if username else None
+    resp = {"ok": True, "message": "If the account exists and email is configured, a reset token will be sent."}
     if not user:
-        # Don't leak account existence
-        return jsonify({"ok": True, "message": "If the account exists, a reset token has been prepared."})
+        return jsonify(resp)
 
     raw_token = secrets.token_urlsafe(24)
     db.create_reset_token(user["id"], _hash_token(raw_token), ttl_seconds=1800)
@@ -122,8 +132,7 @@ def forgot_password():
             "ARIADNE password reset",
             f"Your ARIADNE password reset token (valid 30 minutes):\n\n{raw_token}\n",
         )
-    resp = {"ok": True, "email_sent": sent, "message": "Reset token generated."}
-    if not sent and current_app.config.get("ALLOW_DEV_RESET_PREVIEW", True):
+    if not sent and current_app.config.get("ALLOW_DEV_RESET_PREVIEW", False):
         resp["dev_reset_token"] = raw_token
         resp["note"] = f"Prototype mode ({info}): use dev_reset_token with /api/auth/reset-password."
     return jsonify(resp)
@@ -132,6 +141,8 @@ def forgot_password():
 @bp.post("/reset-password")
 def reset_password():
     data = request.get_json(silent=True) or {}
+    if any(data.get(field) is not None and not isinstance(data[field], str) for field in ("token", "new_password")):
+        return jsonify({"error": "token and new_password must be text"}), 400
     token = (data.get("token") or "").strip()
     new_password = data.get("new_password") or ""
     if not token or len(new_password) < 6:

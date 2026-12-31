@@ -38,6 +38,7 @@ def process_video(
 
     cap = cv2.VideoCapture(input_path)
     if not cap.isOpened():
+        cap.release()
         raise ValueError("Could not open video file (unsupported format or corrupted).")
 
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
@@ -138,8 +139,12 @@ def process_video(
             frame_idx += 1
     finally:
         cap.release()
+        detector.stabilizer.reset(stream_id)
         if writer is not None:
             writer.release()
+
+    if not processed:
+        raise ValueError("No video frames could be decoded.")
 
     avg_latency = round(sum(latencies) / len(latencies), 1) if latencies else 0.0
     est_fps = round(1000.0 / avg_latency, 1) if avg_latency > 0 else 0.0

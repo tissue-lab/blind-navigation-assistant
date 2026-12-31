@@ -1,15 +1,17 @@
 """ARIADNE - Blind Navigation Assistant (Flask entry point)."""
 import os
+import secrets
 
-from flask import Flask, render_template
+from flask import Flask, jsonify, render_template, request
 
 from models import database as db
+from services.navigation import MAX_ACCURACY_M
 
 
 def create_app(test_config=None) -> Flask:
     app = Flask(__name__)
     app.config.update(
-        SECRET_KEY="dev-secret",
+        SECRET_KEY=secrets.token_hex(32),
         DATABASE_PATH="blind_navigation.db",
         MODEL_WEIGHTS="yolo/best.pt",
         OBJECT_MODEL_WEIGHTS="yolo26n.pt",
@@ -18,7 +20,7 @@ def create_app(test_config=None) -> Flask:
         CONF_THRESHOLD=0.35,
         UPLOAD_FOLDER="uploads",
         MAX_CONTENT_LENGTH=64 * 1024 * 1024,  # 64 MB for recorded videos
-        ALLOW_DEV_RESET_PREVIEW=True,
+        ALLOW_DEV_RESET_PREVIEW=False,
         DEEPSEEK_CONFIG={},
         EMAIL_CONFIG={},
     )
@@ -44,9 +46,16 @@ def create_app(test_config=None) -> Flask:
     app.register_blueprint(family.bp)
     app.register_blueprint(evaluation.bp)
 
+    @app.before_request
+    def validate_json_body():
+        if request.is_json and request.endpoint and request.blueprint:
+            if not isinstance(request.get_json(silent=True), dict):
+                return jsonify({"error": "Expected a JSON object"}), 400
+
     @app.get("/")
     def index():
-        return render_template("index.html")
+        return render_template("index.html", max_gps_accuracy=MAX_ACCURACY_M,
+                               local_speech_available=assistant.local_speech_available())
 
     if not app.config.get("TESTING") and app.config.get("WARMUP_DETECTOR", True):
         import threading

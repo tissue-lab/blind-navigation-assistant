@@ -4,6 +4,8 @@ import time
 from collections import defaultdict, deque
 from typing import Dict, List
 
+from services.navigation import P_ALIGN, P_ROUTE
+
 
 class GuidanceBus:
     def __init__(self, max_events: int = 200):
@@ -41,3 +43,11 @@ class GuidanceBus:
         with self._lock:
             self._events.pop(user_id, None)
             self._receipts.pop(user_id, None)
+
+    def discard_route_events(self, user_id: int) -> None:
+        with self._lock:
+            events = self._events[user_id]
+            self._events[user_id] = deque(
+                (event for event in events if event.get("priority") not in (P_ALIGN, P_ROUTE)),
+                maxlen=events.maxlen,
+            )

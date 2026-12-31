@@ -103,4 +103,33 @@ const finish = st => { const d = st.pending; st.pending = null; d && d(); };
   assert.strictEqual(state.spoken[1], 'STOP CAR');
 })();
 
+// Muting during a safety announcement leaves it playing and drops queued chatter.
+(() => {
+  const { s, state } = make();
+  s.enqueue({ text: 'Hazard', priority: 0 });
+  s.enqueue({ text: 'Chat', priority: 4 });
+  s.setMuted(true);
+  assert.strictEqual(state.cancels, 0);
+  finish(state);
+  s.setMuted(false);
+  assert.deepStrictEqual(state.spoken, ['Hazard']);
+})();
+
+// A new route can begin at context 1 after the previous route advanced.
+(() => {
+  const { s, state } = make();
+  s.enqueue({ text: 'Old route', priority: 2, context_version: 5 });
+  s.resetRoute();
+  s.enqueue({ text: 'New route', priority: 2, context_version: 1 });
+  assert.deepStrictEqual(state.spoken, ['Old route', 'New route']);
+  s.reset();
+  assert.strictEqual(s.repeatLast(), false);
+})();
+
+(() => {
+  const { s, state } = make();
+  s.enqueue({ text: 'Old hazard', priority: 0, ttl: 2, age_ms: 3000 });
+  assert.deepStrictEqual(state.spoken, []);
+})();
+
 console.log('guidance.js: all tests passed');

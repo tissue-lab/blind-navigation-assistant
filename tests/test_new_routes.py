@@ -2,7 +2,9 @@ import io
 import os
 import tempfile
 import unittest
+import wave
 from pathlib import Path
+from unittest.mock import patch
 
 from app import create_app
 from routes import guidance
@@ -27,6 +29,7 @@ class NewRoutesTests(unittest.TestCase):
             "UPLOAD_FOLDER": os.path.join(self.tmp, "uploads"),
             "TESTING": True,
             "ALLOW_YOLO_DOWNLOAD": False,
+            "ALLOW_DEV_RESET_PREVIEW": True,
         })
         fake_obj = ObstacleDetector(
             custom_object_fn=lambda _img: [
@@ -43,6 +46,36 @@ class NewRoutesTests(unittest.TestCase):
         client.post("/api/auth/register", json={"username": name, "password": "password123", "role": role})
         return client.post("/api/auth/login", json={"username": name, "password": "password123"})
 
+    def test_malformed_json_is_reported_without_an_internal_error(self):
+        self.register_login(self.c, "alice")
+        for url, field in (("/api/auth/login", "username"), ("/api/auth/register", "email"),
+                           ("/api/assistant/chat", "message"), ("/api/family/link", "relation"),
+                           ("/api/family/message", "text"), ("/api/eval/feedback", "scenario")):
+            with self.subTest(url=url):
+                self.assertEqual(self.c.post(url, json=[1]).status_code, 400)
+                self.assertEqual(self.c.post(url, json={field: 123}).status_code, 400)
+
+    def test_local_speech_requires_auth_and_loopback(self):
+        url = "/api/assistant/transcribe-local"
+        self.assertEqual(self.c.post(url).status_code, 401)
+        self.register_login(self.c, "alice")
+        with patch("services.local_speech.POWERSHELL", "powershell.exe"):
+            self.assertEqual(self.c.post(url).status_code, 415)
+            self.assertEqual(self.c.post(url, data=b"invalid", content_type="audio/wav").status_code, 400)
+            silence = io.BytesIO()
+            with wave.open(silence, "wb") as clip:
+                clip.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                clip.writeframes(bytes(3200))
+            response = self.c.post(url, data=silence.getvalue(), content_type="audio/wav")
+            self.assertEqual(response.status_code, 422)
+            self.assertIn("signal is too low", response.get_json()["error"])
+            self.assertEqual(self.c.post(url, data=b"audio", content_type="audio/wav",
+                                         environ_overrides={"REMOTE_ADDR": "192.0.2.1"}).status_code, 503)
+            with patch("services.local_speech.transcribe", return_value="Next step") as transcribe:
+                result = self.c.post(url, data=b"test clip", content_type="audio/wav")
+                self.assertEqual(result.get_json()["text"], "Next step")
+                transcribe.assert_called_once_with(b"test clip")
+
     def test_settings_and_password_reset_flow(self):
         self.register_login(self.c, "alice")
         r = self.c.put("/api/auth/settings", json={
@@ -58,11 +91,18 @@ class NewRoutesTests(unittest.TestCase):
         self.assertEqual(s["user_mode"], "detailed")
         self.assertEqual(s["high_contrast"], 1)
 
+        self.app.config["ALLOW_DEV_RESET_PREVIEW"] = False
+        known = self.c.post("/api/auth/forgot-password", json={"username": "alice"}).get_json()
+        unknown = self.c.post("/api/auth/forgot-password", json={"username": "unknown"}).get_json()
+        self.assertEqual(known, unknown)
+        self.app.config["ALLOW_DEV_RESET_PREVIEW"] = True
+
         # Password reset flow (dev preview mode)
         fp = self.c.post("/api/auth/forgot-password", json={"username": "alice"}).get_json()
         tok = fp["dev_reset_token"]
         rp = self.c.post("/api/auth/reset-password", json={"token": tok, "new_password": "newpassword123"})
         self.assertEqual(rp.status_code, 200)
+        self.assertEqual(self.c.post("/api/auth/reset-password", json={"token": tok, "new_password": "another123"}).status_code, 400)
         self.assertEqual(self.c.post("/api/auth/login", json={"username": "alice", "password": "password123"}).status_code, 401)
         self.assertEqual(self.c.post("/api/auth/login", json={"username": "alice", "password": "newpassword123"}).status_code, 200)
 
@@ -152,8 +192,16 @@ class NewRoutesTests(unittest.TestCase):
         # Unlinked stranger cannot view location
         self.assertEqual(stranger_c.get(f"/api/family/location/{user_id}").status_code, 403)
 
-        # Link family & verify location + P3 message delivery
+        # Sharing only starts after the recipient accepts the request.
         self.assertEqual(fam_c.post("/api/family/link", json={"username": "rahul", "relation": "sister"}).status_code, 201)
+        family_id = fam_c.get("/api/auth/me").get_json()["id"]
+        pending = fam_c.get("/api/family/links").get_json()["links"][0]
+        self.assertEqual(pending["status"], "pending")
+        self.assertIsNone(pending["latest_location"])
+        self.assertEqual(fam_c.get(f"/api/family/location/{user_id}").status_code, 403)
+        self.assertEqual(fam_c.post(f"/api/family/link/{user_id}/accept").status_code, 404)
+        self.assertEqual(fam_c.post("/api/family/message", json={"recipient_id": user_id, "text": "Hello"}).status_code, 403)
+        self.assertEqual(user_c.post(f"/api/family/link/{family_id}/accept").status_code, 200)
         loc = fam_c.get(f"/api/family/location/{user_id}").get_json()
         self.assertAlmostEqual(loc["latest"]["lat"], 12.9716, places=4)
 
@@ -161,6 +209,8 @@ class NewRoutesTests(unittest.TestCase):
         self.assertEqual(sent.status_code, 201)
         evs = user_c.get("/api/navigation/events").get_json()["events"]
         self.assertTrue(any(e["priority"] == 3 and "footpath" in e["text"] for e in evs))
+        self.assertEqual(user_c.delete(f"/api/family/link/{family_id}").status_code, 200)
+        self.assertEqual(fam_c.get(f"/api/family/location/{user_id}").status_code, 403)
 
     def test_evaluation_and_usability_endpoints(self):
         self.register_login(self.c, "alice")

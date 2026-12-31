@@ -58,6 +58,35 @@ class HttpGuidanceTests(unittest.TestCase):
     def test_start_validation(self):
         self.login()
         self.assertEqual(self.c.post("/api/navigation/start", json={"steps": [{"x": 1}]}).status_code, 400)
+        for steps in ([None], [{**STEPS[0], "start": None}], [{**STEPS[0], "end": [100, 0]}],
+                      [{**STEPS[0], "end": [float("nan"), 0]}], [{**STEPS[0], "end": ["31", "121"]}]):
+            with self.subTest(steps=steps):
+                self.assertEqual(self.c.post("/api/navigation/start", json={"steps": steps}).status_code, 400)
+
+    def test_malformed_camera_and_receipt_fields(self):
+        self.login()
+        for fields in ({"width": "abc", "height": "480"}, {"width": "640"},
+                       {"width": "-1", "height": "480"}, {"captured_at": "nan"}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.c.post("/api/navigation/frame", data={"seq": "1", **fields}).status_code, 400)
+        for payload in ({"event_id": "bad"}, {"event_id": 1, "progress": -1}):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.c.post("/api/navigation/receipt", json=payload).status_code, 400)
+
+    def test_logout_ends_navigation(self):
+        self.login()
+        self.c.post("/api/navigation/start", json={"steps": STEPS})
+        self.assertEqual(self.c.post("/api/auth/logout").status_code, 200)
+        self.assertEqual(self.c.get("/api/navigation/events").status_code, 401)
+        self.login()
+        self.assertFalse(self.c.get("/api/navigation/events").get_json()["status"]["active"])
+
+    def test_assistant_stop_ends_navigation(self):
+        self.login()
+        self.c.post("/api/navigation/start", json={"steps": STEPS})
+        result = self.c.post("/api/assistant/chat", json={"message": "Stop!"}).get_json()
+        self.assertEqual(result["reply"], "Navigation stopped.")
+        self.assertFalse(self.c.get("/api/navigation/events").get_json()["status"]["active"])
 
     def test_start_publishes_event(self):
         self.login()

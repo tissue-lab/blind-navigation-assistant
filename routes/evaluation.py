@@ -46,6 +46,8 @@ def checklist():
 @login_required
 def submit_feedback():
     data = request.get_json(silent=True) or {}
+    if any(data.get(field) is not None and not isinstance(data[field], str) for field in ("scenario", "lighting", "notes")):
+        return jsonify({"error": "scenario, lighting and notes must be text"}), 400
     scenario = (data.get("scenario") or "").strip()
     lighting = (data.get("lighting") or "normal").strip()
     if not scenario:
@@ -55,7 +57,7 @@ def submit_feedback():
         latency = max(1, min(5, int(data.get("latency_rating", 3))))
         safety = max(1, min(5, int(data.get("safety_rating", 3))))
         false_alerts = max(0, int(data.get("false_alert_count", 0)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return jsonify({"error": "ratings and false_alert_count must be integers"}), 400
     notes = (data.get("notes") or "").strip()[:500]
     row = db.save_usability_feedback(

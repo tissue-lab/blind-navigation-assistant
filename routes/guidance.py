@@ -1,4 +1,6 @@
 """Live navigation endpoints: session, GPS, camera frames, object/hazard alerts, event stream, receipts."""
+import math
+import threading
 import time
 from typing import Dict
 
@@ -22,6 +24,7 @@ locations = LocationStore()
 sessions: Dict[int, NavigationManager] = {}
 alert_engine = ObstacleAlertEngine()
 _observer: VisionObserver = None
+_observer_lock = threading.Lock()
 _settings_cache: Dict[int, tuple] = {}  # uid -> (settings_dict, fetched_at)
 SETTINGS_CACHE_TTL_S = 5.0
 
@@ -45,7 +48,9 @@ def _get_cached_settings(uid: int) -> Dict:
 
 def get_observer() -> VisionObserver:
     global _observer
-    if _observer is None:
+    with _observer_lock:
+        if _observer is not None:
+            return _observer
         cfg = current_app.config
         obj_detector = ObstacleDetector(
             object_weights=cfg.get("OBJECT_MODEL_WEIGHTS", "yolo26n.pt"),
@@ -60,12 +65,13 @@ def get_observer() -> VisionObserver:
             hazard_weights=cfg.get("HAZARD_MODEL_WEIGHTS", "yolo/hazards_best.pt"),
             obstacle_detector=obj_detector,
         )
-    return _observer
+        return _observer
 
 
 def set_observer(obs: VisionObserver) -> None:
     global _observer
-    _observer = obs
+    with _observer_lock:
+        _observer = obs
 
 
 def get_obstacle_detector() -> ObstacleDetector:
@@ -85,11 +91,20 @@ def _validate_steps(steps):
     if not isinstance(steps, list) or not steps:
         return "steps must be a non-empty list"
     for s in steps:
-        if not all(k in s for k in ("instruction", "start", "end")):
+        if not isinstance(s, dict) or not all(k in s for k in ("instruction", "start", "end")):
             return "each step needs instruction, start, end"
-        if len(s["start"]) != 2 or len(s["end"]) != 2:
-            return "start/end must be [lat, lng]"
+        if not isinstance(s["instruction"], str) or not s["instruction"].strip():
+            return "each step needs a text instruction"
+        for point in (s["start"], s["end"]):
+            if (not isinstance(point, (list, tuple)) or len(point) != 2
+                    or not all(type(value) in (int, float) for value in point)
+                    or not _valid_coordinates(*point)):
+                return "start/end must be [lat, lng] within coordinate bounds"
     return None
+
+
+def _valid_coordinates(lat, lng):
+    return -90 <= lat <= 90 and -180 <= lng <= 180
 
 
 @bp.post("/start")
@@ -112,12 +127,18 @@ def start():
 @bp.post("/stop")
 @login_required
 def stop():
-    uid = session["user_id"]
+    stop_session(session["user_id"])
+    return jsonify({"ok": True})
+
+
+def stop_session(uid, *, announce=True):
     alert_engine.reset_user(uid)
     mgr = sessions.pop(uid, None)
     if mgr:
-        bus.publish_many(uid, mgr.stop())
-    return jsonify({"ok": True})
+        bus.discard_route_events(uid)
+        events = mgr.stop()
+        if announce:
+            bus.publish_many(uid, events)
 
 
 @bp.post("/position")
@@ -127,15 +148,17 @@ def position():
     data = request.get_json(silent=True) or {}
     try:
         lat, lng = float(data["lat"]), float(data["lng"])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return jsonify({"error": "lat and lng required"}), 400
-    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+    if not _valid_coordinates(lat, lng):
         return jsonify({"error": "coordinates out of range"}), 400
     accuracy = data.get("accuracy")
     try:
         accuracy = float(accuracy) if accuracy is not None else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         accuracy = None
+    if accuracy is not None and (not math.isfinite(accuracy) or accuracy < 0):
+        return jsonify({"error": "accuracy must be a finite, non-negative number"}), 400
     locations.add(uid, lat, lng, accuracy)
     db.record_location(uid, lat, lng, accuracy)
     mgr = sessions.get(uid)
@@ -153,8 +176,10 @@ def route():
     try:
         o = data["origin"]
         origin = (float(o["lat"]), float(o["lng"]))
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return jsonify({"error": "origin {lat, lng} required"}), 400
+    if not _valid_coordinates(*origin):
+        return jsonify({"error": "origin coordinates out of range"}), 400
     dest = data.get("destination")
     try:
         if isinstance(dest, str) and dest.strip():
@@ -163,10 +188,12 @@ def route():
             dlat, dlng, label = float(dest["lat"]), float(dest["lng"]), "destination"
         else:
             return jsonify({"error": "destination required"}), 400
+        if not _valid_coordinates(dlat, dlng):
+            return jsonify({"error": "destination coordinates out of range"}), 400
         result = route_provider.walking_route(origin, (dlat, dlng))
     except route_provider.RouteError as e:
         return jsonify({"error": str(e)}), 502
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return jsonify({"error": "invalid destination"}), 400
     result["destination"] = {"lat": dlat, "lng": dlng, "label": label}
     return jsonify(result)
@@ -187,10 +214,18 @@ def frame():
         seq = int(request.form["seq"])
     except (KeyError, ValueError):
         return jsonify({"error": "seq required"}), 400
+    if seq < 0:
+        return jsonify({"error": "seq must be non-negative"}), 400
     size = None
-    if request.form.get("width") and request.form.get("height"):
-        size = (int(request.form["width"]), int(request.form["height"]))
+    if "width" in request.form or "height" in request.form:
+        width = request.form.get("width", type=int)
+        height = request.form.get("height", type=int)
+        if not width or not height or min(width, height) < 0:
+            return jsonify({"error": "width and height must be positive integers"}), 400
+        size = (width, height)
     captured = request.form.get("captured_at", type=float)
+    if "captured_at" in request.form and (captured is None or not math.isfinite(captured)):
+        return jsonify({"error": "captured_at must be a finite timestamp"}), 400
     detect_objects = request.form.get("detect_objects", "0").lower() in ("1", "true", "yes")
     include_annotated = request.form.get("annotate", "0").lower() in ("1", "true", "yes")
 
@@ -219,7 +254,10 @@ def frame():
     mgr = sessions.get(uid)
     if result.get("accepted"):
         if mgr:
-            bus.publish_many(uid, mgr.update_alignment(result["observation"]))
+            alignment_events = mgr.update_alignment(result["observation"])
+            if not settings.get("encouragement", 1):
+                alignment_events = [event for event in alignment_events if event["type"] != "alignment_recovered"]
+            bus.publish_many(uid, alignment_events)
         if detect_objects:
             ctx_ver = mgr.context_version if mgr else 1
             alerts = alert_engine.build_events(
@@ -250,8 +288,12 @@ def events():
 def receipt():
     uid = session["user_id"]
     data = request.get_json(silent=True) or {}
-    if "event_id" not in data:
-        return jsonify({"error": "event_id required"}), 400
-    bus.receipt(uid, int(data["event_id"]), data.get("status", "played"),
-                float(data.get("progress", 1.0)))
+    try:
+        event_id = int(data["event_id"])
+        progress = float(data.get("progress", 1.0))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return jsonify({"error": "a numeric event_id and progress are required"}), 400
+    if event_id < 1 or not 0 <= progress <= 1:
+        return jsonify({"error": "event_id must be positive and progress must be between 0 and 1"}), 400
+    bus.receipt(uid, event_id, data.get("status", "played"), progress)
     return jsonify({"ok": True})

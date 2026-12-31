@@ -61,9 +61,32 @@ node tests/test_guidance.js
 python scripts/evaluate.py --out eval_report.json
 ```
 
+### Browser tests
+
+Install `playwright-core` and point `CHROME_PATH` to Chrome or Edge. The Flask test server uses a temporary database and a deterministic walking route. It also prepares a test image and video.
+
+```powershell
+$env:ARIADNE_TEST_DIR = Join-Path $env:TEMP 'ariadne-browser-tests'
+npm install --prefix $env:ARIADNE_TEST_DIR playwright-core
+python -m tests.browser_server
+```
+
+In a second PowerShell terminal from the project directory, run the Flask browser suite. Set `ARIADNE_TEST_URL` if you override the server's default port of 18123.
+
+```powershell
+$env:ARIADNE_TEST_DIR = Join-Path $env:TEMP 'ariadne-browser-tests'
+$env:NODE_PATH = Join-Path $env:ARIADNE_TEST_DIR 'node_modules'
+$env:CHROME_PATH = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+node tests/browser_flows.cjs
+```
+
+For the companion UI, start `streamlit run streamlit_app.py --server.port 18501`, then run `node tests/streamlit_browser.cjs` with the same environment variables. The browser tests use synthetic camera input and check speech commands and output through test callbacks.
+
 ## Notes on Real-World Limits
 - First run with `ultralytics` downloads `yolo26n.pt` (~5 MB). Without `ultralytics`/weights, the app runs honestly in classical fallback mode (yellow tactile paving + heuristic curb/pothole cues marked `est`/`heuristic`).
 - Classical fallback detectors can be fooled by shadows, dark grates, or yellow objects; fine-tuning YOLO26 on a diverse labeled dataset is strongly recommended.
-- Password reset sends SMTP email when `EMAIL_CONFIG` is set in `config.py`; otherwise it provides a clearly labeled prototype token preview when `ALLOW_DEV_RESET_PREVIEW = True`.
+- Password reset sends SMTP email when `EMAIL_CONFIG` is set in `config.py`. Enable `ALLOW_DEV_RESET_PREVIEW = True` only when testing with disposable local accounts.
+- New family links share location and enable messaging after the recipient opens Family and selects **Accept**.
+- If the browser speech service fails on a local Windows installation, press the microphone button again and speak when **Listening locally** appears. This uses the installed English (US) Windows speech recognizer and keeps the short audio clip in memory.
 - DeepSeek / OpenAI-compatible LLM replies in the ChatAgent are enabled when `DEEPSEEK_CONFIG["api_key"]` is set; otherwise all specialized agents and local chat responses run offline.
 - Phones require HTTPS to expose GPS/camera APIs outside `localhost`.

@@ -35,11 +35,33 @@
 
     setMuted(flag) {
       this.muted = Boolean(flag);
-      if (this.muted && this.current) {
-        this.cancelFn();
-        this.current = null;
+      if (this.muted) {
+        this.queue = this.queue.filter(e => e.priority === 0);
+        if (this.current && this.current.priority > 0) this._cancelCurrent();
       }
-      if (!this.muted) this._pump();
+      this._pump();
+    }
+
+    _cancelCurrent() {
+      this.current = null;
+      this.cancelFn();
+    }
+
+    resetRoute() {
+      this.contextVersion = 0;
+      this.queue = this.queue.filter(e => !CONTEXT_BOUND.has(e.priority));
+      if (this.current && CONTEXT_BOUND.has(this.current.priority)) this._cancelCurrent();
+      this._pump();
+    }
+
+    reset() {
+      this.queue = [];
+      this.seen.clear();
+      this.log = [];
+      this.lastSpoken = null;
+      this.contextVersion = 0;
+      this.muted = false;
+      if (this.current) this._cancelCurrent();
     }
 
     repeatLast() {
@@ -53,8 +75,8 @@
         // purge queued, context-bound speech tied to older context
         this.queue = this.queue.filter(e => !this._stale(e));
         if (this.current && this._stale(this.current)) {
-          this.cancelFn();
-          this._finish(this.current);
+          this._cancelCurrent();
+          this._pump();
         }
       }
     }
@@ -74,6 +96,7 @@
         this.seen.add(ev.id);
       }
       const e = Object.assign({ priority: 5 }, ev, { _enqueuedAt: this.now() });
+      if (Number.isFinite(ev.age_ms)) e._enqueuedAt -= Math.max(0, ev.age_ms);
       if (e.context_version !== undefined && e.context_version > this.contextVersion) {
         this.setContext(e.context_version);
       }
@@ -86,8 +109,7 @@
       if (this.current && e.priority < this.current.priority) {
         // interrupt less urgent speech; keep it only if it is durable
         const interrupted = this.current;
-        this.cancelFn();
-        this.current = null;
+        this._cancelCurrent();
         if (interrupted.ttl === undefined && interrupted.priority <= 4) {
           this.queue.push(interrupted);
           this.queue.sort((a, b) => a.priority - b.priority || a._enqueuedAt - b._enqueuedAt);
@@ -98,7 +120,8 @@
     }
 
     _finish(e) {
-      if (this.current === e) this.current = null;
+      if (this.current !== e) return;
+      this.current = null;
       this._pump();
     }
 

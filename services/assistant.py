@@ -16,6 +16,8 @@ from services.voice_guidance import summarize_scene
 def route_intent(text: str) -> str:
     """Classify user utterance into one of: settings, scene, map, family, help, chat."""
     q = (text or "").strip().lower()
+    if q.rstrip('.!') == 'stop':
+        return "map"
     if re.search(r"\b(faster|slower|louder|quieter|volume|speed|concise|detailed|standard mode|call me|preferred name|encourag)", q):
         return "settings"
     if re.search(r"\b(ahead|in front|obstacle|detect|what do you see|what is there|safe to walk|lighting|camera|scene|hazard|pothole|curb)", q):
@@ -114,8 +116,10 @@ def _handle_map(
     latest_loc: Optional[Dict],
 ) -> Tuple[str, Dict]:
     q = text.lower()
-    if "stop navigation" in q:
-        return "Say 'Stop' or press the Stop button to end navigation.", {"action": "stop_navigation"}
+    if "stop navigation" in q or q.rstrip('.!') == 'stop':
+        if not nav_mgr or not nav_mgr.active:
+            return "Navigation is already stopped.", {"action": "stop_navigation"}
+        return "Navigation stopped.", {"action": "stop_navigation"}
 
     if "where am i" in q or "my location" in q:
         if not latest_loc:
@@ -173,7 +177,7 @@ def _handle_family(user_id: int, text: str, publish_fn=None) -> Tuple[str, Dict]
     m = re.search(r"(?:message|tell)\s+family\s+(?:that\s+)?(.+)", text, flags=re.IGNORECASE)
     if m:
         body = m.group(1).strip()
-        links = db.get_family_links(user_id)
+        links = [link for link in db.get_family_links(user_id) if link["status"] == "accepted"]
         if not links:
             return "No family accounts are linked yet. Add one in the Family tab.", {"sent": 0}
         sent = 0
@@ -185,7 +189,7 @@ def _handle_family(user_id: int, text: str, publish_fn=None) -> Tuple[str, Dict]
             sent += 1
         return f"Sent your message to {sent} linked family account{'s' if sent != 1 else ''}.", {"sent": sent}
 
-    links = db.get_family_links(user_id)
+    links = [link for link in db.get_family_links(user_id) if link["status"] == "accepted"]
     return (
         f"You have {len(links)} linked family account{'s' if len(links) != 1 else ''}. "
         "Say 'read family messages' or 'message family I am safe'.",

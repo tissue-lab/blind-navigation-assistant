@@ -7,10 +7,11 @@ supports both:
 """
 import io
 import json
+import warnings
 
 import streamlit as st
 import streamlit.components.v1 as components
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from services.evaluator import evaluate_lighting_suite
 from services.image_annotator import annotate_image
@@ -47,6 +48,17 @@ def speak_in_browser(text: str, rate: float = 1.0, volume: float = 1.0):
     )
 
 
+def load_image(upload):
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(upload.getvalue())) as image:
+                return image.convert("RGB")
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, Image.DecompressionBombWarning):
+        st.error("Could not open the image. Choose a valid image within the supported size.")
+        return None
+
+
 st.title("ARIADNE – Blind Navigation Assistant")
 st.warning(
     "Academic prototype (BCS586). Monocular distances and heuristic hazard cues are approximate — "
@@ -77,8 +89,8 @@ with tab_detect:
         else st.camera_input("Capture an image")
     )
 
-    if uploaded is not None:
-        img = Image.open(io.BytesIO(uploaded.getvalue())).convert("RGB")
+    img = load_image(uploaded) if uploaded is not None else None
+    if img is not None:
         res = detector.detect_image(
             img,
             conf_threshold=conf,
@@ -126,9 +138,12 @@ with tab_detect:
 with tab_eval:
     st.write("Test detection robustness across `normal`, `low_light`, `very_dark`, `bright_glare`, `motion_blur`, and `low_contrast`.")
     eval_file = st.file_uploader("Optional test image (leave blank for built-in synthetic sidewalk scene)", type=["jpg", "jpeg", "png"])
+    report = None
     if st.button("Run Benchmark"):
-        imgs = [Image.open(io.BytesIO(eval_file.getvalue())).convert("RGB")] if eval_file else None
-        report = evaluate_lighting_suite(detector, images=imgs, conf_threshold=conf)
+        image = load_image(eval_file) if eval_file else None
+        if not eval_file or image is not None:
+            report = evaluate_lighting_suite(detector, images=[image] if image else None, conf_threshold=conf)
+    if report is not None:
         c1, c2, c3 = st.columns(3)
         c1.metric("Mean Latency", f"{report['overall']['mean_latency_ms']} ms")
         c2.metric("P95 Latency", f"{report['overall']['p95_latency_ms']} ms")

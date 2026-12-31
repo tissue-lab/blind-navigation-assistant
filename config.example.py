@@ -1,6 +1,7 @@
 """Copy to config.py and edit. config.py is git-ignored."""
 
-SECRET_KEY = "change-me"
+# Set a deployment-specific random key to retain sign-ins across server restarts.
+# SECRET_KEY = "replace-with-a-random-secret"
 
 # SQLite database path (zero-setup local storage)
 DATABASE_PATH = "blind_navigation.db"
@@ -17,8 +18,8 @@ ALLOW_YOLO_DOWNLOAD = True
 # Default detection confidence threshold
 CONF_THRESHOLD = 0.35
 
-# Set False in production deployments to hide dev password-reset tokens in API responses
-ALLOW_DEV_RESET_PREVIEW = True
+# Enable only for disposable local accounts when testing the reset workflow.
+ALLOW_DEV_RESET_PREVIEW = False
 
 # --- Optional external APIs ---
 # Any OpenAI-compatible chat completions endpoint (optional; local multi-agent router works offline)
