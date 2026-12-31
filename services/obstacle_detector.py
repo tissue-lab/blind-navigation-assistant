@@ -16,8 +16,11 @@ Features aligned with project requirements:
 """
 import io
 import os
+import queue
+import threading
 import time
 from collections import deque
+from concurrent.futures import Future
 from typing import Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -41,6 +44,53 @@ try:
     import cv2  # type: ignore
 except Exception:
     cv2 = None
+
+
+# Persistent single-thread worker for ALL PyTorch/OpenMP inference calls.
+# On Windows, calling PyTorch/OpenMP from short-lived Werkzeug HTTP threads leaks
+# ~34 MB of virtual memory (paging file) per thread until OMP Error #137 / MemoryError.
+# Executing all YOLO calls on one dedicated OS thread keeps RSS and VMS completely flat.
+class _InferenceWorker:
+    def __init__(self):
+        self._q: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+
+    def _ensure_started(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            t = threading.Thread(target=self._loop, name="ariadne-yolo-worker", daemon=True)
+            t.start()
+            self._thread = t
+
+    def _loop(self) -> None:
+        if torch is not None:
+            try:
+                # Avoid oversubscribing CPU cores during live streaming
+                torch.set_num_threads(min(2, max(1, (os.cpu_count() or 2) // 2)))
+            except Exception:
+                pass
+        while True:
+            fn, args, kwargs, fut = self._q.get()
+            if fut.set_running_or_notify_cancel():
+                try:
+                    fut.set_result(fn(*args, **kwargs))
+                except BaseException as exc:
+                    fut.set_exception(exc)
+
+    def submit(self, fn: Callable, *args, **kwargs):
+        if threading.current_thread() is self._thread:
+            return fn(*args, **kwargs)
+        self._ensure_started()
+        fut: Future = Future()
+        self._q.put((fn, args, kwargs, fut))
+        return fut.result()
+
+
+_yolo_worker = _InferenceWorker()
 
 # Per-class defaults (at DEFAULT_CONF_THRESHOLD) so small handheld objects like bottles/cups/phones
 # remain detectable without requiring the user to hunt through Settings. When the user changes
@@ -362,31 +412,34 @@ class ObstacleDetector:
             "heuristics_enabled": self.enable_heuristics,
             "conf_threshold": self.conf_threshold,
             "object_class_count": len(classes),
-            "hazard_classes": hazard_classes or (["tactile_paving", "curb", "pothole"] if self.enable_heuristics else []),
+            "hazard_classes": hazard_classes or (["tactile_paving", "curb", "pothole", "stairs"] if self.enable_heuristics else []),
         }
 
     def _run_yolo(self, model, img, conf: float, imgsz: int = DEFAULT_IMGSZ) -> List[Dict]:
-        kwargs = dict(conf=min(conf, 0.20), imgsz=int(imgsz), max_det=DEFAULT_MAX_DET, verbose=False)
-        if torch is not None:
-            with torch.inference_mode():
+        def _infer():
+            kwargs = dict(conf=min(conf, 0.20), imgsz=int(imgsz), max_det=DEFAULT_MAX_DET, verbose=False)
+            if torch is not None:
+                with torch.inference_mode():
+                    res = model.predict(img, **kwargs)[0]
+            else:
                 res = model.predict(img, **kwargs)[0]
-        else:
-            res = model.predict(img, **kwargs)[0]
-        names = getattr(model, "names", {})
-        out: List[Dict] = []
-        for box in res.boxes:
-            cls_id = int(box.cls[0])
-            label = str(names.get(cls_id, cls_id)).strip().lower()
-            coords = [float(v) for v in box.xyxy[0].tolist()]
-            score = float(box.conf[0])
-            out.append({
-                "label": label,
-                "conf": score,
-                "bbox": coords,
-                "source": "yolo",
-                "category": "paving" if label == "tactile_paving" else ("hazard" if label in HAZARD_CLASSES else "object"),
-            })
-        return out
+            names = getattr(model, "names", {})
+            out: List[Dict] = []
+            for box in res.boxes:
+                cls_id = int(box.cls[0])
+                label = str(names.get(cls_id, cls_id)).strip().lower()
+                coords = [float(v) for v in box.xyxy[0].tolist()]
+                score = float(box.conf[0])
+                out.append({
+                    "label": label,
+                    "conf": score,
+                    "bbox": coords,
+                    "source": "yolo",
+                    "category": "paving" if label == "tactile_paving" else ("hazard" if label in HAZARD_CLASSES else "object"),
+                })
+            return out
+
+        return _yolo_worker.submit(_infer)
 
     def warmup(self, imgsz: int = DEFAULT_LIVE_IMGSZ) -> None:
         """Run one dummy inference so the first live camera frame has no cold-start stall."""
@@ -437,13 +490,14 @@ class ObstacleDetector:
                 raw.extend(self._run_yolo(self.hazard_model, yolo_input, conf, imgsz=eff_imgsz))
 
         if use_heur:
-            # Skip heuristic surface cues when YOLO already found tactile_paving/pothole/curb
+            # Skip heuristic surface cues when YOLO already found tactile_paving/pothole/curb/stairs
             found_labels = {d.get("label") for d in raw if d.get("source") == "yolo"}
             heur_dets, _, _ = detect_hazards_image(
                 rgb,
                 include_tactile="tactile_paving" not in found_labels,
                 include_curb="curb" not in found_labels,
                 include_pothole="pothole" not in found_labels,
+                include_stairs="stairs" not in found_labels and "step" not in found_labels,
             )
             raw.extend(heur_dets)
 

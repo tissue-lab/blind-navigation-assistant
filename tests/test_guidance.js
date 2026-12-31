@@ -103,4 +103,20 @@ const finish = st => { const d = st.pending; st.pending = null; d && d(); };
   assert.strictEqual(state.spoken[1], 'STOP CAR');
 })();
 
+// 8. listening mode silences ALL speech (even P0), drops transient alerts, holds durable messages
+(() => {
+  const { s, state } = make();
+  s.enqueue({ id: 1, text: 'ongoing route', priority: 2 });
+  s.setListening(true);
+  assert.strictEqual(state.cancels, 1);
+  // transient obstacle alert is dropped while speaking
+  assert.strictEqual(s.enqueue({ id: 2, text: 'Warning: bottle ahead', priority: 2, ttl: 4 }), false);
+  // even urgent P0 stays silent while the user is speaking
+  assert.strictEqual(s.enqueue({ id: 3, text: 'STOP', priority: 0 }), true);
+  assert.deepStrictEqual(state.spoken, ['ongoing route']);
+  // once listening ends, durable message plays (transient one does NOT)
+  s.setListening(false);
+  assert.deepStrictEqual(state.spoken, ['ongoing route', 'STOP']);
+})();
+
 console.log('guidance.js: all tests passed');

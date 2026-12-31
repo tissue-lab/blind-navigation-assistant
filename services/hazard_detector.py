@@ -192,11 +192,114 @@ def _detect_pothole_numpy(
     }]
 
 
+def _detect_stairs_candidates(gray: np.ndarray, scale: float) -> List[Dict]:
+    """Detect groups of >= 3 roughly evenly spaced horizontal step edges (potential stairs).
+
+    Works for both ascending and descending staircases viewed from chest/handheld height.
+    Explicitly tagged `source: "heuristic"` because window blinds, shelves, or slatted
+    fences can resemble stairs; custom-trained YOLO weights (`yolo/hazards_best.pt`)
+    should be used for reliable real-world stairs detection.
+    """
+    h, w = gray.shape
+    r0, r1 = int(0.30 * h), int(0.96 * h)
+    roi = gray[r0:r1].astype(np.float32)
+    rh = roi.shape[0]
+    if rh < 32 or w < 32:
+        return []
+
+    if HAS_CV2:
+        blurred = cv2.GaussianBlur(roi, (5, 5), 0)
+        gy = np.abs(cv2.Sobel(blurred, cv2.CV_32F, 0, 1, ksize=3))
+        gx = np.abs(cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3))
+    else:
+        gy = np.abs(np.diff(roi, axis=0, prepend=roi[:1]))
+        gx = np.abs(np.diff(roi, axis=1, prepend=roi[:, :1]))
+
+    horiz_mask = (gy > 32.0) & (gy > 1.7 * (gx + 5.0))
+    row_strength = horiz_mask.mean(axis=1)
+
+    # Reject completely chaotic textures where almost every row looks like an edge
+    if float(row_strength.mean()) > 0.42:
+        return []
+
+    min_row_strength = 0.32
+    min_peak_sep = max(6, int(0.05 * rh))
+    # Find local maxima rows above min_row_strength with non-maximum suppression by min_peak_sep
+    candidate_rows = np.where(row_strength >= min_row_strength)[0]
+    if candidate_rows.size == 0:
+        return []
+
+    peaks: List[int] = []
+    for idx in sorted(candidate_rows, key=lambda r: float(row_strength[r]), reverse=True):
+        r = int(idx)
+        if all(abs(r - p) >= min_peak_sep for p in peaks):
+            peaks.append(r)
+    peaks.sort()
+
+    # Too few (likely a single curb/table edge) or too many (likely blinds/fabric pattern)
+    if len(peaks) < 3 or len(peaks) > 14:
+        return []
+
+    # Find the longest contiguous run of regularly spaced peaks
+    gaps = [peaks[i + 1] - peaks[i] for i in range(len(peaks) - 1)]
+    # Evaluate all sub-runs of >= 3 peaks to ignore 1 stray ceiling/curb line
+    best_run: List[int] = []
+    for start in range(len(peaks) - 2):
+        for end in range(start + 3, len(peaks) + 1):
+            sub_gaps = gaps[start:end - 1]
+            mean_gap = float(np.mean(sub_gaps))
+            if mean_gap < min_peak_sep:
+                continue
+            cv_gap = float(np.std(sub_gaps)) / mean_gap
+            # Stairs in perspective may narrow gradually upward, so allow CV <= 0.55
+            if cv_gap <= 0.55 and (end - start) > len(best_run):
+                best_run = peaks[start:end]
+
+    if len(best_run) < 3:
+        return []
+
+    # Verify horizontal column overlap: the detected step lines must share a wide common span
+    col_hits = horiz_mask[best_run].mean(axis=0)
+    shared_cols = np.where(col_hits >= 0.5)[0]
+    if shared_cols.size < int(0.32 * w):
+        return []
+
+    # Restrict bounding box to the contiguous horizontal span covering the steps
+    x1 = int(shared_cols[0])
+    x2 = int(shared_cols[-1])
+    span_w = x2 - x1 + 1
+    if span_w < int(0.32 * w):
+        return []
+
+    y1 = max(0, r0 + best_run[0] - 5)
+    y2 = min(h - 1, r0 + best_run[-1] + 6)
+    avg_strength = float(np.mean([row_strength[p] for p in best_run]))
+    conf = round(min(0.64, 0.30 + min(0.18, (len(best_run) - 2) * 0.045) + avg_strength * 0.22), 3)
+    inv = 1.0 / scale
+    return [{
+        "label": "stairs",
+        "conf": conf,
+        "bbox": [round(x1 * inv, 1), round(y1 * inv, 1), round((x2 + 1) * inv, 1), round((y2 + 1) * inv, 1)],
+        "source": "heuristic",
+        "category": "hazard",
+    }]
+
+
+def _boxes_overlap_vert(a: List[float], b: List[float]) -> bool:
+    inter_x = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    inter_y = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    if inter_x <= 0 or inter_y <= 0:
+        return False
+    area_b = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
+    return (inter_x * inter_y) / area_b >= 0.45
+
+
 def detect_hazards_image(
     img: Image.Image,
     include_tactile: bool = True,
     include_curb: bool = True,
     include_pothole: bool = True,
+    include_stairs: bool = True,
 ) -> Tuple[List[Dict], int, int]:
     """Run classical fallback detectors for specialized surface hazards on a PIL Image."""
     ow, oh = img.size
@@ -214,12 +317,18 @@ def detect_hazards_image(
                 "category": "paving",
             })
 
-    if include_curb or include_pothole:
+    if include_curb or include_pothole or include_stairs:
         scale = WORK_WIDTH / float(ow) if ow > WORK_WIDTH else 1.0
         small = rgb_img.resize((max(1, int(ow * scale)), max(1, int(oh * scale))))
         gray = _to_gray(np.asarray(small))
+        stairs_dets = _detect_stairs_candidates(gray, scale) if include_stairs else []
+        detections.extend(stairs_dets)
         if include_curb:
-            detections.extend(_detect_curb_edges(gray, scale))
+            for curb in _detect_curb_edges(gray, scale):
+                # Avoid reporting a single curb edge right inside a detected staircase
+                if any(_boxes_overlap_vert(st["bbox"], curb["bbox"]) for st in stairs_dets):
+                    continue
+                detections.append(curb)
         if include_pothole:
             detections.extend(_detect_pothole_candidates(gray, scale))
 

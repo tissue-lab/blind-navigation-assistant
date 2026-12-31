@@ -30,6 +30,7 @@
       this.seen = new Set();
       this.log = []; // texts that actually started speaking (useful for diagnostics/tests)
       this.muted = false;
+      this.listening = false;
       this.lastSpoken = null;
     }
 
@@ -40,6 +41,21 @@
         this.current = null;
       }
       if (!this.muted) this._pump();
+    }
+
+    setListening(flag) {
+      this.listening = Boolean(flag);
+      if (this.listening) {
+        // Silence immediately while the user is speaking a voice command
+        if (this.current) {
+          this.cancelFn();
+          this.current = null;
+        }
+        // Drop queued transient alerts (obstacle/alignment) so they don't burst out later
+        this.queue = this.queue.filter(e => e.ttl === undefined);
+      } else {
+        this._pump();
+      }
     }
 
     repeatLast() {
@@ -79,6 +95,7 @@
       }
       if (this._stale(e)) return false;
       if (this.muted && e.priority > 0) return false; // never silently drop P0 safety events
+      if (this.listening && e.ttl !== undefined) return false; // drop transient alerts while user is speaking
 
       this.queue.push(e);
       this.queue.sort((a, b) => a.priority - b.priority || a._enqueuedAt - b._enqueuedAt);
@@ -103,7 +120,7 @@
     }
 
     _pump() {
-      if (this.current) return;
+      if (this.current || this.listening) return;
       while (this.queue.length) {
         const e = this.queue.shift();
         if (this._expired(e) || this._stale(e)) continue;

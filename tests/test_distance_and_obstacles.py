@@ -137,6 +137,20 @@ class HazardAndAnnotationTests(unittest.TestCase):
         labels = {d["label"] for d in dets}
         self.assertIn("tactile_paving", labels)
         self.assertIn("curb", labels)
+        self.assertNotIn("stairs", labels)
+
+    def test_stairs_heuristic_detects_regular_steps_and_suppresses_curb(self):
+        # Synthetic staircase: 5 evenly spaced contrasting horizontal steps spanning center width
+        img = Image.new("RGB", (640, 480), (190, 195, 200))
+        d = ImageDraw.Draw(img)
+        for i in range(5):
+            y_top = 190 + i * 48
+            d.rectangle([100, y_top, 540, y_top + 22], fill=(215, 212, 205))  # tread
+            d.rectangle([100, y_top + 22, 540, y_top + 48], fill=(95, 95, 102))  # riser
+        dets, _, _ = detect_hazards_image(img, include_tactile=False, include_pothole=False)
+        labels = {x["label"] for x in dets}
+        self.assertIn("stairs", labels)
+        self.assertNotIn("curb", labels)
 
     def test_obstacle_detector_custom_fn_and_annotator(self):
         def fake_obj(_img):
